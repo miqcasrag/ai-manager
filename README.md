@@ -1,0 +1,95 @@
+# AI Manager
+
+A single Bash script to run **local AI** on your own machine with Docker:
+a **server** that runs the models and a **client** (the web page you chat
+in), reachable from your home network and through **Tailscale**.
+
+| Servers | |
+|---|---|
+| **Ollama** | Chat and code; easiest to download and manage models |
+| **llama.cpp** | Chat and code; lightest, can use Intel graphics (Vulkan) |
+| **LocalAI** | All in one: chat, code and creating pictures |
+
+| Clients | |
+|---|---|
+| **LibreChat** | Full chat app with accounts (default) |
+| **Open WebUI** | Lighter chat app with accounts |
+| **Built-in** | The server's own web page (llama.cpp, LocalAI) |
+
+## Requirements
+
+- Debian, Fedora or Arch
+
+## Installation
+
+```bash
+git clone https://github.com/miqcasrag/ai-manager.git
+cd ai-manager
+chmod +x ai-manager.sh
+./ai-manager.sh
+```
+
+Then go to **Setup > Install** and choose the server and the client.
+
+## Usage
+
+```bash
+./ai-manager.sh              # main menu
+./ai-manager.sh server       # start/stop, status, logs
+./ai-manager.sh models       # download, remove, test models
+./ai-manager.sh network      # home network and Tailscale access
+./ai-manager.sh setup        # install, update, uninstall
+```
+
+Run `./ai-manager.sh <section> --help` for each section's commands.
+
+## Features
+
+### 1. Server
+- Start, stop, restart, status (also shown on the main menu) and logs.
+
+### 2. Models
+- Download models by use (general chat, coding, fast answers, images):
+  the list marks which fit in this machine's RAM and recommends the best
+  one that does. Or search for more: ollama.com (Ollama), Hugging Face
+  (llama.cpp) or LocalAI's gallery.
+- Remove models and test their speed (LocalAI picture models make a
+  test picture).
+- How long a model stays in RAM after the last message, and the context
+  size.
+- CPU priority (Low by default): the server gives way to other services
+  while they need the CPU, and uses the whole CPU when they don't.
+  Optional hard CPU limit. Intel GPU on/off for llama.cpp and LocalAI.
+
+### 3. Network
+Access from other devices, like Jellyfin: `http://<home IP>:<port>` on
+your home network and `http://<Tailscale IP>:<port>` through Tailscale.
+Home network access can be turned off to keep it Tailscale-only. HTTP by
+default or HTTPS (by name, lets the phone install it as an app). Also
+opens or closes LibreChat sign-ups: close them once your account exists.
+
+### 4. Setup
+- **Install** — Docker, the server and client you choose, a first model
+  and access from other devices.
+- **Update** — the script itself (from this repository), then the
+  latest server and client images. The main menu checks for a new
+  version of the script every time it opens (in the background) and
+  shows it, also in Setup; without a connection the check is skipped.
+- **Uninstall** — full removal of the containers, images, models and data.
+
+## Notes
+
+- Everything runs in containers named `ai-*` with its data in `ai/` next
+  to the script, independent of any other AI service on the machine
+  (e.g. the Ollama used by
+  [AzerothCore Manager](https://github.com/miqcasrag/azerothcore-manager)).
+- Nothing is exposed to the internet. The server only listens on
+  `127.0.0.1` unless its own page is the client; llama.cpp and LocalAI
+  are protected by an API key, LocalAI's page also by accounts, and
+  LibreChat's database by its own password.
+- The first account created in the client is the administrator.
+
+## Disclaimer
+
+This script was written with the help of an AI assistant. Review it
+before running it on your system and use it at your own risk.

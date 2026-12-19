@@ -1,0 +1,4389 @@
+#!/usr/bin/env bash
+
+set -o pipefail
+
+# ============================================================
+# ai-manager.sh
+#
+# A single-file tool to run local AI on this machine with Docker: a
+# server that runs the models and a client (the web page you chat in),
+# reachable from the home network and from Tailscale. Choose them at
+# install:
+#
+#   Servers   Ollama      chat and code, easiest to manage models
+#             llama.cpp   chat and code, lightest, Intel GPU (Vulkan)
+#             LocalAI     all in one: chat, code and image generation
+#   Clients   LibreChat   full chat app with accounts (default)
+#             Open WebUI  lighter chat app with accounts
+#             Built-in    the server's own web page (llama.cpp, LocalAI)
+#
+# Organized into four sections:
+#   server    start/stop/restart, status, logs
+#   models    download, remove and test models; memory and CPU settings
+#   network   home network and Tailscale access, sign-ups
+#   setup     install, update and uninstall
+#
+# Everything runs in containers named ai-* with its data in ai/ next to
+# the script, independent of any other AI service on this machine
+# (e.g. azerothcore-manager's Ollama).
+#
+# Usage:
+#   ./ai-manager.sh                     interactive top-level menu
+#   ./ai-manager.sh server  [args...]   -> the server section's commands
+#   ./ai-manager.sh models  [args...]   -> the models section's commands
+#   ./ai-manager.sh network [args...]   -> the network section's commands
+#   ./ai-manager.sh setup   [args...]   -> the setup section's commands
+# ============================================================
+
+SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The script file itself (symlinks resolved) and the arguments it was
+# started with -- used by the self-update to swap the file and re-open it.
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_ARGS=("$@")
+APP_DIR="$SCRIPT_DIR/ai"
+DATA_DIR="$APP_DIR/data"
+COMPOSE_FILE="$APP_DIR/docker-compose.yml"
+SETTINGS_FILE="$APP_DIR/manager.conf"
+OS_RELEASE_FILE="/etc/os-release"
+
+# --- Servers (all listen on 127.0.0.1 unless their own web page is the
+#     client and Home network is on)
+OLLAMA_PORT=11435
+OLLAMA_URL="http://127.0.0.1:$OLLAMA_PORT"
+OLLAMA_IMAGE="docker.io/ollama/ollama:latest"
+OLLAMA_CONTAINER="ai-ollama"
+
+LLAMACPP_PORT=8081
+LLAMACPP_IMAGE_CPU="ghcr.io/ggml-org/llama.cpp:server"
+LLAMACPP_IMAGE_GPU="ghcr.io/ggml-org/llama.cpp:server-vulkan"
+LLAMACPP_CONTAINER="ai-llamacpp"
+
+LOCALAI_PORT=8080
+LOCALAI_IMAGE_CPU="docker.io/localai/localai:latest"
+LOCALAI_IMAGE_GPU="docker.io/localai/localai:latest-gpu-intel"
+LOCALAI_CONTAINER="ai-localai"
+
+# --- Clients
+OWUI_IMAGE="ghcr.io/open-webui/open-webui:main"
+LC_IMAGE="registry.librechat.ai/librechat-ai/librechat-dev:latest"
+MONGO_IMAGE="docker.io/library/mongo:8.0.20"
+MEILI_IMAGE="docker.io/getmeili/meilisearch:v1.35.1"
+
+OWUI_PORT_DEFAULT=3000
+LC_PORT_DEFAULT=3080
+LC_MONGO_PORT=27018
+LC_MEILI_PORT=7701
+
+# Model catalogue, chosen by use: "server|use|name|download GB|description".
+# Within each use, from the most complete to the lightest; the menu marks
+# which fit in this machine's RAM and recommends the first that fits.
+# MoE models only compute with a small part of the model per word, so
+# they are fast on a CPU -- but the whole model must still fit in RAM.
+# Names: Ollama's library (ollama), Hugging Face "repo:quant" (llamacpp),
+# LocalAI's gallery (localai).
+MODEL_USES=(
+    "chat|General chat"
+    "code|Coding"
+    "fast|Fast answers"
+    "vision|Images"
+)
+
+MODEL_CATALOG=(
+    "ollama|chat|qwen3.6:35b-a3b|23|MoE ~3B active, top quality"
+    "ollama|chat|qwen3.5:35b|22|MoE ~3B active"
+    "ollama|chat|gemma4:26b-a4b-it-qat|16|MoE ~4B active, multilingual"
+    "ollama|chat|gpt-oss:20b|14|MoE ~3.6B active, OpenAI"
+    "ollama|chat|qwen3.5:9b|6.6|dense, good Spanish"
+    "ollama|chat|qwen3.5:4b|3.4|light all-rounder, good Spanish"
+    "ollama|chat|qwen3.5:2b|2.7|lighter"
+    "ollama|chat|qwen3.5:0.8b|1.2|tiny, basic answers"
+    "ollama|code|qwen3-coder:30b|19|MoE ~3B active, best coder"
+    "ollama|code|gpt-oss:20b|14|MoE ~3.6B active, reasoning + code"
+    "ollama|code|qwen2.5-coder:14b|9.0|dense, slower on CPU"
+    "ollama|code|qwen2.5-coder:7b|4.7|dense"
+    "ollama|code|qwen2.5-coder:3b|1.9|light"
+    "ollama|code|qwen2.5-coder:1.5b|1.0|tiny, completions"
+    "ollama|fast|qwen3:30b|19|MoE ~3B active, large but quick"
+    "ollama|fast|lfm2:24b|14|MoE 2B active, fast for its size"
+    "ollama|fast|granite4:7b-a1b-h|4.2|MoE ~1B active, very fast"
+    "ollama|fast|qwen3.5:2b|2.7|small"
+    "ollama|fast|granite4:3b-h|1.9|small"
+    "ollama|fast|qwen3.5:0.8b|1.2|tiny"
+    "ollama|fast|gemma3:1b|0.8|tiny"
+    "ollama|vision|gemma4:26b-a4b-it-qat|16|reads pictures, MoE ~4B active"
+    "ollama|vision|gemma4:12b-it-qat|7.2|reads pictures, multilingual"
+    "ollama|vision|qwen3.5:9b|6.6|reads pictures, good Spanish"
+    "ollama|vision|gemma4:e4b-it-qat|6.1|reads pictures, multilingual"
+    "ollama|vision|gemma4:e2b-it-qat|4.3|reads pictures, light"
+    "ollama|vision|qwen3.5:4b|3.4|reads pictures, good Spanish"
+
+    "llamacpp|chat|google/gemma-4-26B-A4B-it-qat-q4_0-gguf:q4_0|16|MoE ~4B active, multilingual"
+    "llamacpp|chat|ggml-org/gpt-oss-20b-GGUF:mxfp4|14|MoE ~3.6B active, OpenAI"
+    "llamacpp|chat|google/gemma-4-12B-it-qat-q4_0-gguf:q4_0|7.2|dense, multilingual"
+    "llamacpp|chat|ibm-granite/granite-4.2-8b-GGUF:Q4_K_M|5.0|dense"
+    "llamacpp|chat|MaziyarPanahi/Qwen3-8B-GGUF:Q4_K_M|5.0|dense"
+    "llamacpp|chat|google/gemma-4-E4B-it-qat-q4_0-gguf:q4_0|6.1|light all-rounder, multilingual"
+    "llamacpp|chat|MaziyarPanahi/Qwen3-4B-GGUF:Q4_K_M|2.5|light"
+    "llamacpp|code|unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M|19|MoE ~3B active, best coder"
+    "llamacpp|code|ggml-org/gpt-oss-20b-GGUF:mxfp4|14|MoE ~3.6B active, reasoning + code"
+    "llamacpp|code|MaziyarPanahi/Qwen3-8B-GGUF:Q4_K_M|5.0|dense"
+    "llamacpp|code|MaziyarPanahi/Qwen3-4B-GGUF:Q4_K_M|2.5|light"
+    "llamacpp|fast|bartowski/Qwen_Qwen3-30B-A3B-GGUF:Q4_K_M|19|MoE ~3B active, large but quick"
+    "llamacpp|fast|ibm-granite/granite-4.2-3b-GGUF:Q4_K_M|2.0|small"
+    "llamacpp|fast|MaziyarPanahi/Qwen3-1.7B-GGUF:Q4_K_M|1.1|tiny"
+    "llamacpp|vision|google/gemma-4-26B-A4B-it-qat-q4_0-gguf:q4_0|16|reads pictures, MoE ~4B active"
+    "llamacpp|vision|google/gemma-4-12B-it-qat-q4_0-gguf:q4_0|7.2|reads pictures, multilingual"
+    "llamacpp|vision|google/gemma-4-E4B-it-qat-q4_0-gguf:q4_0|6.1|reads pictures, multilingual"
+    "llamacpp|vision|google/gemma-4-E2B-it-qat-q4_0-gguf:q4_0|4.3|reads pictures, light"
+
+    "localai|chat|qwen3.5-35b-a3b|22|MoE ~3B active, top quality"
+    "localai|chat|gemma-4-26b-a4b-it-qat-q4_0|16|MoE ~4B active, multilingual"
+    "localai|chat|gpt-oss-20b|14|MoE ~3.6B active, OpenAI"
+    "localai|chat|gemma-4-12b-it-qat-q4_0|7.2|dense, multilingual"
+    "localai|chat|gemma-4-e4b-it-qat-q4_0|6.1|light all-rounder, multilingual"
+    "localai|chat|qwen3-4b|2.5|light"
+    "localai|code|qwen3-coder-30b-a3b-instruct|19|MoE ~3B active, best coder"
+    "localai|code|gpt-oss-20b|14|MoE ~3.6B active, reasoning + code"
+    "localai|code|qwen3-8b|5.0|dense"
+    "localai|code|qwen3-4b|2.5|light"
+    "localai|fast|qwen3-30b-a3b|19|MoE ~3B active, large but quick"
+    "localai|fast|lfm2-24b-a2b|14|MoE 2B active, fast for its size"
+    "localai|fast|granite-4.2-3b-q4|2.0|small"
+    "localai|fast|qwen3-1.7b|1.1|tiny"
+    "localai|vision|flux.2-klein-4b-q8_0-ggml|7.5|creates pictures, best quality (slow on CPU)"
+    "localai|vision|Z-Image-Turbo|6.5|creates pictures, photorealistic, few steps"
+    "localai|vision|sd-1.5-ggml|1.6|creates pictures, light and quickest"
+    "localai|vision|gemma-4-e4b-it-qat-q4_0|6.1|reads pictures, multilingual"
+)
+
+# Searching for more models ("Search" in the model menu): Ollama's
+# library (ollama.com, read like a browser does: it has no search API;
+# sizes from its registry), Hugging Face's API (llama.cpp) and LocalAI's
+# own gallery API.
+OLLAMA_SITE="https://ollama.com"
+OLLAMA_REGISTRY="https://registry.ollama.ai"
+HF_API="https://huggingface.co/api"
+
+# Share of the machine's total RAM kept for the system and other services
+# (never less than 2 GB); the rest is what a model may use.
+RAM_RESERVE_PCT=25
+
+KEEP_ALIVE_DEFAULT="5m"
+CONTEXT_DEFAULT=8192
+
+# ============================================================
+# Colours
+# ============================================================
+
+if [[ -t 1 ]]; then
+    RESET="\033[0m"
+    BOLD="\033[1m"
+    DIM="\033[2m"
+    GREEN="\033[32m"
+    RED="\033[31m"
+    YELLOW="\033[33m"
+    CYAN="\033[36m"
+else
+    RESET=""
+    BOLD=""
+    DIM=""
+    GREEN=""
+    RED=""
+    YELLOW=""
+    CYAN=""
+fi
+
+# ============================================================
+# UI
+# ============================================================
+
+clear_screen() {
+    clear 2>/dev/null || true
+}
+
+header() {
+    clear_screen
+
+    echo
+    echo -e "${BOLD}${1:-AI Manager}${RESET}"
+    echo "────────────────────────────────────────"
+    echo
+}
+
+success() {
+    echo -e "${GREEN}✓${RESET} $1"
+}
+
+error() {
+    echo -e "${RED}✗${RESET} $1"
+}
+
+warning() {
+    echo -e "${YELLOW}!${RESET} $1"
+}
+
+info() {
+    echo -e "${CYAN}›${RESET} $1"
+}
+
+pause() {
+    echo
+    read -r -p "Press Enter to continue..."
+}
+
+confirm() {
+    local answer
+
+    read -r -p "$1 [y/N]: " answer
+
+    [[ "$answer" =~ ^[Yy]$ ]]
+}
+
+confirm_yes() {
+    # Same as confirm, but Enter means yes.
+    local answer
+
+    read -r -p "$1 [Y/n]: " answer
+
+    [[ -z "$answer" || "$answer" =~ ^[Yy]$ ]]
+}
+
+invalid_selection() {
+    error "Invalid selection."
+    sleep 1
+}
+
+# ============================================================
+# Settings (ai/manager.conf, KEY=value)
+# ============================================================
+
+get_setting() {
+
+    # $1 = key, $2 = default
+    local value=""
+
+    if [[ -f "$SETTINGS_FILE" ]]; then
+        value="$(grep -E "^$1=" "$SETTINGS_FILE" 2>/dev/null | tail -n1 | cut -d= -f2-)"
+    fi
+
+    echo "${value:-${2:-}}"
+}
+
+ensure_app_dir() {
+    # The app folder holds keys (librechat.env, docker-compose.yml with
+    # Meilisearch's key, manager.conf) and the chats: only this user may
+    # read it. Containers that run as root don't need the permission.
+    mkdir -p "$APP_DIR"
+    chmod 700 "$APP_DIR" 2>/dev/null || true
+}
+
+save_setting() {
+
+    # $1 = key, $2 = value
+    ensure_app_dir
+    touch "$SETTINGS_FILE"
+
+    if grep -qE "^$1=" "$SETTINGS_FILE"; then
+        local tmp
+        tmp="$(mktemp)"
+        awk -v k="$1" -v v="$2" 'BEGIN { FS = OFS = "=" }
+            $1 == k { print k "=" v; next } { print }' "$SETTINGS_FILE" > "$tmp" &&
+            cat "$tmp" > "$SETTINGS_FILE"
+        rm -f "$tmp"
+    else
+        echo "$1=$2" >> "$SETTINGS_FILE"
+    fi
+
+    chmod 600 "$SETTINGS_FILE" 2>/dev/null || true
+}
+
+random_hex() {
+
+    # $1 = number of bytes; prints 2*$1 hex characters.
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex "$1"
+    else
+        head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'
+        echo
+    fi
+}
+
+is_installed() {
+    [[ -f "$COMPOSE_FILE" ]]
+}
+
+# ------------------------------------------------------------
+# Server (runs the models) and client (the web page you chat in)
+# ------------------------------------------------------------
+
+server_kind() {
+    # ollama (default) | llamacpp | localai
+    get_setting SERVER ollama
+}
+
+server_label() {
+    case "${1:-$(server_kind)}" in
+        llamacpp) echo "llama.cpp" ;;
+        localai)  echo "LocalAI" ;;
+        *)        echo "Ollama" ;;
+    esac
+}
+
+server_container() {
+    case "$(server_kind)" in
+        llamacpp) echo "$LLAMACPP_CONTAINER" ;;
+        localai)  echo "$LOCALAI_CONTAINER" ;;
+        *)        echo "$OLLAMA_CONTAINER" ;;
+    esac
+}
+
+server_service() {
+    # Its name in docker-compose.yml.
+    case "$(server_kind)" in
+        llamacpp) echo "llamacpp" ;;
+        localai)  echo "localai" ;;
+        *)        echo "ollama" ;;
+    esac
+}
+
+server_port() {
+    case "$(server_kind)" in
+        llamacpp) echo "$LLAMACPP_PORT" ;;
+        localai)  echo "$LOCALAI_PORT" ;;
+        *)        echo "$OLLAMA_PORT" ;;
+    esac
+}
+
+server_url() {
+    echo "http://127.0.0.1:$(server_port)"
+}
+
+server_has_web() {
+    # The server's own web page can be the client.
+    [[ "${1:-$(server_kind)}" == "llamacpp" || "${1:-$(server_kind)}" == "localai" ]]
+}
+
+server_makes_images() {
+    [[ "$(server_kind)" == "localai" ]]
+}
+
+server_gpu_capable() {
+    # Intel GPU acceleration: llama.cpp (Vulkan) and LocalAI (oneAPI).
+    [[ "$(server_kind)" == "llamacpp" || "$(server_kind)" == "localai" ]]
+}
+
+gpu_enabled() {
+    server_gpu_capable && [[ "$(get_setting GPU 0)" == "1" ]]
+}
+
+gpu_available() {
+    # The machine has a GPU render device to give to a container.
+    compgen -G "/dev/dri/renderD*" >/dev/null
+}
+
+server_api_key() {
+    # Key the clients and this script use to reach llama.cpp / LocalAI
+    # (Ollama has none: it only listens on 127.0.0.1).
+    local key
+    key="$(get_setting SERVER_API_KEY)"
+    if [[ -z "$key" ]]; then
+        key="sk-$(random_hex 24)"
+        save_setting SERVER_API_KEY "$key"
+    fi
+    echo "$key"
+}
+
+client_kind() {
+    # librechat (default) | openwebui | builtin
+    get_setting CLIENT librechat
+}
+
+ui_kind() {
+    # Kept for the client-specific code below.
+    client_kind
+}
+
+ui_label() {
+    case "$(client_kind)" in
+        openwebui) echo "Open WebUI" ;;
+        builtin)   echo "$(server_label) web" ;;
+        *)         echo "LibreChat" ;;
+    esac
+}
+
+ui_port() {
+    case "$(client_kind)" in
+        openwebui) get_setting UI_PORT "$OWUI_PORT_DEFAULT" ;;
+        builtin)   server_port ;;
+        *)         get_setting UI_PORT "$LC_PORT_DEFAULT" ;;
+    esac
+}
+
+ui_container() {
+    case "$(client_kind)" in
+        openwebui) echo "ai-open-webui" ;;
+        builtin)   server_container ;;
+        *)         echo "ai-librechat" ;;
+    esac
+}
+
+# ============================================================
+# System: distribution, packages, sudo
+# ============================================================
+
+os_release_value() {
+    # $1 = field of /etc/os-release (ID, ID_LIKE, VERSION_CODENAME...)
+    (
+        # shellcheck disable=SC1090
+        . "$OS_RELEASE_FILE" 2>/dev/null
+        eval "echo \"\${$1:-}\""
+    )
+}
+
+distro_family() {
+
+    # debian | fedora | arch | unknown -- derivatives follow their parent.
+    local id like
+    id="$(os_release_value ID)"
+    like="$(os_release_value ID_LIKE)"
+
+    case " $id $like " in
+        *" debian "*|*" ubuntu "*|*" raspbian "*) echo "debian" ;;
+        *" fedora "*)                              echo "fedora" ;;
+        *" arch "*)                                echo "arch" ;;
+        *)                                         echo "unknown" ;;
+    esac
+}
+
+ensure_sudo_cached() {
+
+    # $1 = what needs it. Returns 1 when sudo can't be had, so the
+    # caller stops before changing anything.
+    local reason="$1"
+
+    [[ "$EUID" -eq 0 ]] && return 0
+
+    if ! command -v sudo >/dev/null 2>&1; then
+        error "$reason needs administrator rights, but sudo is not installed."
+        case "$(distro_family)" in
+            fedora|arch)
+                info "As root: install sudo, then add your user to the wheel group:"
+                echo "    usermod -aG wheel ${USER:-$(whoami)}"
+                ;;
+            *)
+                info "As root: install sudo (apt install sudo), then add your user to the sudo group:"
+                echo "    usermod -aG sudo ${USER:-$(whoami)}"
+                ;;
+        esac
+        info "Log out and back in, then try again."
+        return 1
+    fi
+
+    sudo -n true 2>/dev/null && return 0
+
+    info "$reason needs administrator rights (sudo)."
+
+    if ! sudo -v; then
+        error "No administrator rights (sudo) -- cancelled, nothing was changed."
+        return 1
+    fi
+
+    return 0
+}
+
+PKG_INDEX_UPDATED=0
+
+pkg_install() {
+
+    case "$(distro_family)" in
+
+        debian)
+            if [[ "$PKG_INDEX_UPDATED" -eq 0 ]]; then
+                sudo apt-get update -qq || return 1
+                PKG_INDEX_UPDATED=1
+            fi
+            sudo apt-get install -y "$@"
+            ;;
+
+        fedora)
+            sudo dnf install -y "$@"
+            ;;
+
+        arch)
+            # No -Sy: a sync without a full upgrade is a partial upgrade.
+            if ! sudo pacman -S --needed --noconfirm "$@"; then
+                warning "If pacman couldn't find a package, update the system first: sudo pacman -Syu"
+                return 1
+            fi
+            ;;
+
+        *)
+            error "Unsupported distribution: install manually: $*"
+            return 1
+            ;;
+
+    esac
+}
+
+selinux_active() {
+    command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled
+}
+
+volume_label() {
+    # Bind mounts need a SELinux label on Fedora; nothing elsewhere.
+    selinux_active && echo ":z"
+}
+
+port_in_use() {
+    ss -Hltn "sport = :$1" 2>/dev/null | grep -q .
+}
+
+mem_available_mb() {
+    awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null
+}
+
+mem_total_mb() {
+    awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null
+}
+
+# ============================================================
+# Docker
+# ============================================================
+
+check_docker() {
+
+    if ! command -v docker >/dev/null 2>&1; then
+        error "Docker is not installed. Run Setup > Install."
+        return 1
+    fi
+
+    if ! docker info >/dev/null 2>&1; then
+
+        if docker info 2>&1 | grep -qi "permission denied"; then
+            error "Docker is installed, but this user cannot access it."
+            info "Log out and back in (or run: newgrp docker), then try again."
+        else
+            error "Docker daemon is not running or is not reachable."
+            info "Try: sudo systemctl start docker"
+        fi
+
+        return 1
+    fi
+
+    if ! docker compose version >/dev/null 2>&1; then
+        error "Docker Compose is not installed."
+        return 1
+    fi
+
+    return 0
+}
+
+compose() {
+    (
+        cd "$APP_DIR" || exit 1
+        docker compose "$@"
+    )
+}
+
+container_state() {
+    # running | exited | created | restarting | missing
+    docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo "missing"
+}
+
+remove_docker_conflicts() {
+
+    local family pkg
+    local -a candidates=() installed=()
+    family="$(distro_family)"
+
+    case "$family" in
+        debian) candidates=(docker.io docker-compose docker-compose-v2 docker-doc podman-docker containerd runc) ;;
+        fedora) candidates=(docker docker-client docker-client-latest docker-common docker-latest
+                            docker-latest-logrotate docker-logrotate docker-selinux docker-engine-selinux
+                            docker-engine) ;;
+        *)      return 0 ;;
+    esac
+
+    for pkg in "${candidates[@]}"; do
+        if [[ "$family" == "debian" ]]; then
+            dpkg -s "$pkg" >/dev/null 2>&1 && installed+=("$pkg")
+        else
+            rpm -q "$pkg" >/dev/null 2>&1 && installed+=("$pkg")
+        fi
+    done
+
+    [[ ${#installed[@]} -eq 0 ]] && return 0
+
+    warning "Removing packages that conflict with Docker's own: ${installed[*]}"
+
+    if [[ "$family" == "debian" ]]; then
+        sudo apt-get remove -y "${installed[@]}"
+    else
+        sudo dnf remove -y "${installed[@]}"
+    fi
+}
+
+install_docker_dnf_repo() {
+
+    local url="https://download.docker.com/linux/fedora/docker-ce.repo"
+
+    if [[ ! -f /etc/yum.repos.d/docker-ce.repo ]]; then
+
+        pkg_install dnf-plugins-core || true
+
+        # Fedora 41+ (dnf5) and older releases (dnf4) use different syntax.
+        if ! sudo dnf config-manager addrepo --from-repofile "$url" 2>/dev/null &&
+           ! sudo dnf config-manager --add-repo "$url"; then
+            error "Could not add Docker's repository."
+            return 1
+        fi
+
+    fi
+
+    pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+}
+
+install_docker_apt_repo() {
+
+    pkg_install ca-certificates curl || return 1
+
+    sudo install -m 0755 -d /etc/apt/keyrings
+
+    local os_id os_like repo codename
+
+    os_id="$(os_release_value ID)"
+    os_like="$(os_release_value ID_LIKE)"
+
+    if [[ "$os_id" == "ubuntu" || "$os_like" == *ubuntu* ]]; then
+        repo="ubuntu"
+        codename="$(os_release_value UBUNTU_CODENAME)"
+        [[ -z "$codename" ]] && codename="$(os_release_value VERSION_CODENAME)"
+    else
+        repo="debian"
+        codename="$(os_release_value DEBIAN_CODENAME)"
+        [[ -z "$codename" ]] && codename="$(os_release_value VERSION_CODENAME)"
+    fi
+
+    if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
+        sudo curl -fsSL "https://download.docker.com/linux/$repo/gpg" -o /etc/apt/keyrings/docker.asc || return 1
+        sudo chmod a+r /etc/apt/keyrings/docker.asc
+    fi
+
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$repo $codename stable" |
+        sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+    PKG_INDEX_UPDATED=0
+    pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+}
+
+install_docker_engine() {
+
+    # Docker's own package repository (Debian/Fedora); Arch packages it itself.
+    remove_docker_conflicts
+
+    case "$(distro_family)" in
+        debian) install_docker_apt_repo || return 1 ;;
+        fedora) install_docker_dnf_repo || return 1 ;;
+        arch)   pkg_install docker docker-compose || return 1 ;;
+        *)
+            error "Unsupported distribution. Supported: Debian, Ubuntu, Fedora, Arch and"
+            error "their derivatives. Install Docker manually, then run Install again."
+            return 1
+            ;;
+    esac
+
+    sudo systemctl enable --now docker
+}
+
+install_dependencies() {
+
+    # curl, git (script self-update), jq and ss (iproute2) + Docker. Returns 2 when the user was
+    # just added to the docker group (needs a new login before Docker works).
+    local -a pkgs=()
+
+    command -v curl >/dev/null 2>&1 || pkgs+=(curl)
+    command -v git  >/dev/null 2>&1 || pkgs+=(git)
+    command -v jq   >/dev/null 2>&1 || pkgs+=(jq)
+    command -v ss   >/dev/null 2>&1 || pkgs+=(iproute2)
+
+    if [[ ${#pkgs[@]} -gt 0 ]]; then
+        ensure_sudo_cached "Installing ${pkgs[*]}" || return 1
+        pkg_install "${pkgs[@]}" || { error "Could not install ${pkgs[*]}."; return 1; }
+    fi
+
+    if ! command -v docker >/dev/null 2>&1; then
+        info "Docker is not installed: installing it from Docker's official repository."
+        ensure_sudo_cached "Installing Docker" || return 1
+        install_docker_engine || { error "Docker installation failed."; return 1; }
+        success "Docker installed."
+    elif ! docker compose version >/dev/null 2>&1; then
+        ensure_sudo_cached "Installing Docker Compose" || return 1
+        case "$(distro_family)" in
+            arch) pkg_install docker-compose ;;
+            *)    pkg_install docker-compose-plugin ;;
+        esac || { error "Could not install Docker Compose."; return 1; }
+    fi
+
+    if ! docker info >/dev/null 2>&1 && docker info 2>&1 | grep -qi "permission denied"; then
+        ensure_sudo_cached "Adding your user to the docker group" || return 1
+        sudo usermod -aG docker "${USER:-$(whoami)}" || return 1
+        success "Added ${USER:-$(whoami)} to the docker group."
+        return 2
+    fi
+
+    if ! docker info >/dev/null 2>&1; then
+        ensure_sudo_cached "Starting Docker" || return 1
+        sudo systemctl enable --now docker >/dev/null 2>&1
+    fi
+
+    check_docker
+}
+
+# ============================================================
+# Ollama (own container, independent of any other Ollama)
+# ============================================================
+
+ollama_running() {
+    curl -fsS "$OLLAMA_URL/api/version" >/dev/null 2>&1
+}
+
+ollama_version() {
+    curl -fsS "$OLLAMA_URL/api/version" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
+}
+
+wait_for_ollama() {
+
+    local i
+    for i in $(seq 1 60); do
+        ollama_running && return 0
+        sleep 1
+    done
+    return 1
+}
+
+ol() {
+    # The ollama CLI inside the container (it talks to this Ollama only).
+    local -a tty=()
+    [[ -t 0 && -t 1 ]] && tty=(-t)
+    docker exec -i "${tty[@]}" "$OLLAMA_CONTAINER" ollama "$@"
+}
+
+# ============================================================
+# Server layer: the same operations for Ollama, llama.cpp and LocalAI
+# ============================================================
+
+server_api() {
+
+    # $1 = method, $2 = path, $3 = JSON body (optional). Calls the server's
+    # HTTP API on 127.0.0.1 with its key (llama.cpp, LocalAI). Timeout in
+    # seconds: API_TIMEOUT (default 30).
+    local method="$1" path="$2" body="${3:-}"
+    local -a args=(-fsS -m "${API_TIMEOUT:-30}" -X "$method")
+
+    [[ "$(server_kind)" != "ollama" ]] && args+=(-H "Authorization: Bearer $(server_api_key)")
+    [[ -n "$body" ]] && args+=(-H "Content-Type: application/json" -d "$body")
+
+    curl "${args[@]}" "$(server_url)$path" 2>/dev/null
+}
+
+urlencode() {
+    jq -rn --arg v "$1" '$v | @uri'
+}
+
+server_running() {
+    case "$(server_kind)" in
+        llamacpp) curl -fsS -m 5 "$(server_url)/health" >/dev/null 2>&1 ;;
+        localai)  curl -fsS -m 5 "$(server_url)/readyz" >/dev/null 2>&1 ;;
+        *)        ollama_running ;;
+    esac
+}
+
+server_version() {
+    case "$(server_kind)" in
+        llamacpp) server_api GET /props | jq -r '.build_info // empty' 2>/dev/null | head -n1 ;;
+        localai)  server_api GET /version | jq -r '.version // empty' 2>/dev/null | head -n1 ;;
+        *)        ollama_version ;;
+    esac
+}
+
+wait_for_server() {
+
+    # LocalAI's first start installs its backends: give it longer.
+    local i tries=60
+    [[ "$(server_kind)" == "localai" ]] && tries=300
+    for i in $(seq 1 "$tries"); do
+        server_running && return 0
+        sleep 1
+    done
+    return 1
+}
+
+ensure_server_running() {
+
+    server_running && return 0
+
+    check_docker || return 1
+    compose up -d "$(server_service)" >/dev/null 2>&1 ||
+        { error "Could not start $(server_label)."; return 1; }
+    wait_for_server ||
+        { error "$(server_label) is not answering on $(server_url) (see Server > Logs)."; return 1; }
+}
+
+apply_server_settings() {
+
+    # Regenerates the compose file and recreates only the server container.
+    write_interface_files "$(default_model)"
+    compose up -d "$(server_service)" >/dev/null 2>&1 ||
+        { error "Could not restart $(server_label)."; return 1; }
+    wait_for_server ||
+        { error "$(server_label) is not answering on $(server_url)."; return 1; }
+}
+
+update_server_image() {
+
+    info "Updating the $(server_label) image..."
+    compose pull "$(server_service)" && compose up -d "$(server_service)" >/dev/null 2>&1 ||
+        { error "$(server_label) update failed."; return 1; }
+    wait_for_server || { error "$(server_label) is not answering on $(server_url)."; return 1; }
+    success "$(server_label) $(server_version)."
+}
+
+installed_models() {
+    case "$(server_kind)" in
+        llamacpp)
+            server_api GET /models |
+                jq -r '.data[]? | select((.status.value // "") != "incomplete" and (.status.value // "") != "downloading") | .id' 2>/dev/null
+            ;;
+        localai)
+            server_api GET /v1/models | jq -r '.data[]?.id' 2>/dev/null
+            ;;
+        *)
+            ol list 2>/dev/null | awk 'NR > 1 { print $1 }'
+            ;;
+    esac
+}
+
+model_installed() {
+    installed_models | grep -qxF "$1"
+}
+
+server_loaded_models() {
+    # Models in RAM right now (empty when the server can't tell).
+    case "$(server_kind)" in
+        llamacpp)
+            server_api GET /models |
+                jq -r '.data[]? | select(.status.value == "loaded") | .id' 2>/dev/null
+            ;;
+        localai) ;;
+        *)
+            ol ps 2>/dev/null | awk 'NR > 1 { print $1 }'
+            ;;
+    esac
+}
+
+server_pull_model() {
+    case "$(server_kind)" in
+        llamacpp) llamacpp_pull_model "$1" ;;
+        localai)  localai_pull_model "$1" ;;
+        *)        ollama_pull_model "$1" ;;
+    esac
+}
+
+server_rm_model() {
+    case "$(server_kind)" in
+        llamacpp) server_api DELETE "/models?model=$(urlencode "$1")" >/dev/null ;;
+        localai)  server_api POST "/models/delete/$(urlencode "$1")" >/dev/null ;;
+        *)        ol rm "$1" ;;
+    esac
+}
+
+server_search_model() {
+    case "$(server_kind)" in
+        llamacpp) search_hf_model ;;
+        localai)  search_localai_gallery ;;
+        *)        search_library_model ;;
+    esac
+}
+
+server_search_label() {
+    case "$(server_kind)" in
+        llamacpp) echo "Search Hugging Face" ;;
+        localai)  echo "Search LocalAI's gallery" ;;
+        *)        echo "Search ollama.com" ;;
+    esac
+}
+
+progress_line() {
+    # $1 = done bytes, $2 = total bytes: "  42%  1.2 / 2.9 GB" on one line.
+    awk -v d="$1" -v t="$2" 'BEGIN {
+        if (t > 0) printf "\r  %3d%%  %.1f / %.1f GB   ", d * 100 / t, d / 1e9, t / 1e9
+        else       printf "\r  %.1f GB   ", d / 1e9 }' >&2
+}
+
+llamacpp_pull_model() {
+
+    # $1 = Hugging Face "repo:quant". llama.cpp's router downloads it into
+    # its cache (POST /models); its progress shows in GET /models.
+    local model="$1" body status got total
+
+    body="$(jq -cn --arg m "$model" '{model: $m}')"
+    if ! server_api POST /models "$body" >/dev/null; then
+        error "llama.cpp refused $model (check the name: repo:quant on huggingface.co)."
+        return 1
+    fi
+
+    while true; do
+        sleep 2
+        status="$(server_api GET /models | jq -c --arg m "$model" '.data[]? | select(.id == $m) | .status' 2>/dev/null)"
+        case "$(jq -r '.value // empty' <<< "$status" 2>/dev/null)" in
+            downloading)
+                got="$(jq '[.progress[]?.done] | add // 0' <<< "$status")"
+                total="$(jq '[.progress[]?.total] | add // 0' <<< "$status")"
+                progress_line "$got" "$total"
+                ;;
+            incomplete)
+                echo >&2
+                error "The download of $model stopped before the end."
+                return 1
+                ;;
+            unloaded|loaded|sleeping|loading)
+                echo >&2
+                return 0
+                ;;
+            *)
+                # Not listed (yet, or the download failed and was dropped).
+                [[ -n "$status" ]] || { sleep 3; model_installed "$model" && { echo >&2; return 0; }; }
+                ;;
+        esac
+    done
+}
+
+localai_pull_model() {
+
+    # $1 = LocalAI gallery name. POST /models/apply starts a job; its
+    # progress and result come from /models/jobs/<uuid>.
+    local model="$1" body job state progress err
+
+    body="$(jq -cn --arg id "localai@$model" '{id: $id}')"
+    job="$(server_api POST /models/apply "$body" | jq -r '.uuid // empty' 2>/dev/null)"
+
+    if [[ -z "$job" ]]; then
+        error "LocalAI refused $model (check the name in its gallery)."
+        return 1
+    fi
+
+    while true; do
+        sleep 2
+        state="$(server_api GET "/models/jobs/$job")"
+        progress="$(jq -r '.progress // 0 | floor' <<< "$state" 2>/dev/null)"
+        printf "\r  %3s%%   " "${progress:-0}" >&2
+
+        if [[ "$(jq -r '.processed // false' <<< "$state" 2>/dev/null)" == "true" ]]; then
+            echo >&2
+            err="$(jq -r '.error // empty | if type == "object" then (.message // tostring) else tostring end' <<< "$state" 2>/dev/null)"
+            if [[ -n "$err" && "$err" != "null" ]]; then
+                error "LocalAI: $err"
+                return 1
+            fi
+            return 0
+        fi
+    done
+}
+
+model_makes_images() {
+    # A LocalAI model that creates pictures (from the catalogue).
+    printf '%s\n' "${MODEL_CATALOG[@]}" | grep -qE "^localai\|[a-z]+\|$(printf '%s' "$1" | sed 's/[.]/\\./g')\|[^|]*\|creates pictures"
+}
+
+server_test_model() {
+
+    # $1 = model. Asks a short question and shows the speed (tokens/s);
+    # a LocalAI picture model makes a small image instead.
+    local model="$1" body reply start end secs tokens
+
+    if [[ "$(server_kind)" == "ollama" ]]; then
+        ol run "$model" --verbose "Responde en una frase: ¿qué es Tailscale?" 2>&1 |
+            grep -vE '^(load duration|prompt eval count|prompt eval duration|eval count|eval duration)'
+        echo
+        info "\"eval rate\" is the speed: ~5 tokens/s or more is comfortable to read."
+        return 0
+    fi
+
+    start="$(date +%s)"
+
+    if model_makes_images "$model"; then
+        body="$(jq -cn --arg m "$model" '{model: $m, prompt: "a red bicycle in a sunny street", size: "256x256"}')"
+        if ! API_TIMEOUT=1800 server_api POST /v1/images/generations "$body" >/dev/null; then
+            error "$model couldn't make the picture (see Server > Logs)."
+            return 1
+        fi
+        end="$(date +%s)"
+        success "Picture made in $(( end - start )) s (256x256; bigger ones take longer)."
+        return 0
+    fi
+
+    body="$(jq -cn --arg m "$model" '{model: $m, max_tokens: 200,
+        messages: [{role: "user", content: "Responde en una frase: ¿qué es Tailscale?"}]}')"
+    reply="$(API_TIMEOUT=900 server_api POST /v1/chat/completions "$body")"
+    end="$(date +%s)"
+
+    if [[ -z "$reply" ]]; then
+        error "$model didn't answer (see Server > Logs)."
+        return 1
+    fi
+
+    jq -r '.choices[0].message.content // empty' <<< "$reply" | sed 's/^/  /'
+    echo
+
+    secs=$(( end - start ))
+    (( secs < 1 )) && secs=1
+    tokens="$(jq -r '.timings.predicted_per_second // empty' <<< "$reply" 2>/dev/null)"
+    if [[ -n "$tokens" ]]; then
+        info "Speed: $(printf '%.1f' "$tokens") tokens/s (answer in $secs s, the first time includes loading)."
+    else
+        tokens="$(jq -r '.usage.completion_tokens // 0' <<< "$reply")"
+        info "About $(( tokens / secs )) tokens/s (answer in $secs s, the first time includes loading)."
+    fi
+    info "~5 tokens/s or more is comfortable to read."
+}
+
+server_models_table() {
+    # Installed models, one per line ("  name  size" where known).
+    case "$(server_kind)" in
+        ollama) ol list 2>/dev/null | awk 'NR > 1 { printf "  %-34s %s %s\n", $1, $3, $4 }' ;;
+        *)      installed_models | sed 's/^/  /' ;;
+    esac
+}
+
+keep_alive_seconds() {
+    # "5m" / "1h" / "90s" -> seconds.
+    local v
+    v="$(current_keep_alive)"
+    case "$v" in
+        *h) echo $(( ${v%h} * 3600 )) ;;
+        *m) echo $(( ${v%m} * 60 )) ;;
+        *s) echo "${v%s}" ;;
+        *)  echo 300 ;;
+    esac
+}
+
+render_gids() {
+    # Groups that own the GPU devices (for containers that don't run as root).
+    stat -c '%g' /dev/dri/renderD* /dev/dri/card* 2>/dev/null | sort -u
+}
+
+# ------------------------------------------------------------
+# Search: Hugging Face (llama.cpp) and LocalAI's gallery
+# ------------------------------------------------------------
+
+search_hf_model() {
+
+    # Interactive (menus on stderr): GGUF repositories on Hugging Face,
+    # then one of its files. Prints "repo:quant" on stdout.
+    local query choice repo i file size quant mark
+    local -a repos=() files=() sizes=()
+
+    while true; do
+
+        echo >&2
+        read -r -p "Search Hugging Face (e.g. qwen3, gemma, coder; Enter goes back): " query || return 1
+        [[ -n "${query// /}" ]] || return 1
+
+        info "Searching..." >&2
+        mapfile -t repos < <(curl -fsSL -m 20 --get \
+            --data-urlencode "search=$query" --data-urlencode "filter=gguf" \
+            --data-urlencode "sort=downloads" --data-urlencode "limit=15" \
+            "$HF_API/models" 2>/dev/null | jq -r '.[]?.id' 2>/dev/null)
+
+        if [[ ${#repos[@]} -eq 0 ]]; then
+            warning "Nothing found (or huggingface.co can't be reached)." >&2
+            read -r -p "Exact name instead (repo:quant, e.g. MaziyarPanahi/Qwen3-4B-GGUF:Q4_K_M; Enter to search again): " repo || return 1
+            repo="${repo// /}"
+            [[ -n "$repo" ]] || continue
+            echo "$repo"
+            return 0
+        fi
+
+        {
+            echo
+            echo -e "${BOLD}Results for \"$query\"${RESET} ${DIM}(most downloaded first)${RESET}"
+            echo
+            for i in "${!repos[@]}"; do
+                printf "  %2d  %s\n" "$((i + 1))" "${repos[$i]}"
+            done
+            echo
+            echo "   0  Back"
+            echo
+        } >&2
+
+        while true; do
+            read -r -p "Select: " choice || return 1
+            [[ "$choice" == "0" ]] && break
+            [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#repos[@]} )) && break
+            error "Invalid selection." >&2
+        done
+        [[ "$choice" == "0" ]] && continue
+
+        repo="${repos[$((choice - 1))]}"
+        info "Reading the files of $repo..." >&2
+
+        # One GGUF per quantization (no projectors, no split parts).
+        files=()
+        sizes=()
+        while IFS=$'\t' read -r file size; do
+            files+=("$file")
+            sizes+=("$size")
+        done < <(curl -fsSL -m 20 "$HF_API/models/$repo?blobs=true" 2>/dev/null |
+            jq -r '.siblings[]? | select(.rfilename | test("\\.gguf$"; "i"))
+                   | select(.rfilename | test("mmproj|-0000[2-9]-of-"; "i") | not)
+                   | [.rfilename, (.size // 0)] | @tsv' 2>/dev/null | head -n 20)
+
+        if [[ ${#files[@]} -eq 0 ]]; then
+            warning "No GGUF files found in $repo." >&2
+            continue
+        fi
+
+        {
+            echo
+            echo -e "${BOLD}$repo${RESET}  ${DIM}($(( $(model_budget_mb) / 1024 )) GB for models)${RESET}"
+            echo
+            for i in "${!files[@]}"; do
+                size="$(awk -v b="${sizes[$i]}" 'BEGIN { printf "%.1f", b / 1e9 }')"
+                if [[ "${sizes[$i]}" == "0" ]]; then
+                    mark="${DIM}?${RESET}"
+                elif model_fits "$size"; then
+                    mark="${GREEN}✓${RESET}"
+                else
+                    mark="${RED}✗${RESET}"
+                fi
+                printf "  %2d  %-50s %6s GB  %b\n" "$((i + 1))" "${files[$i]##*/}" "$size" "$mark"
+            done
+            echo
+            echo "   0  Back"
+            echo
+        } >&2
+
+        while true; do
+            read -r -p "Select: " choice || return 1
+            [[ "$choice" == "0" ]] && break
+            if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#files[@]} )); then
+                file="${files[$((choice - 1))]##*/}"
+                # The quantization in the file name is the tag llama.cpp picks it by.
+                quant="$(grep -oiE '(I?Q[0-9]_[A-Z0-9_]*[A-Z0-9]|Q[0-9]_[0-9]|MXFP4|BF16|F16|F32)' <<< "${file%.gguf}" | tail -n1)"
+                if [[ -z "$quant" ]]; then
+                    error "Can't tell the quantization of $file: pick another file." >&2
+                    continue
+                fi
+                echo "$repo:$quant"
+                return 0
+            fi
+            error "Invalid selection." >&2
+        done
+
+    done
+}
+
+search_localai_gallery() {
+
+    # Interactive: LocalAI's gallery (its own API). Prints the name.
+    local query choice i
+    local -a names=() descs=()
+
+    ensure_server_running >&2 || return 1
+
+    while true; do
+
+        echo >&2
+        read -r -p "Search LocalAI's gallery (e.g. qwen, flux, coder; Enter goes back): " query || return 1
+        [[ -n "${query// /}" ]] || return 1
+
+        info "Searching..." >&2
+        names=()
+        descs=()
+        while IFS=$'\t' read -r i choice; do
+            names+=("$i")
+            descs+=("$choice")
+        done < <(API_TIMEOUT=60 server_api GET /models/available |
+            jq -r --arg q "$query" '[.[]? | select(.name | test($q; "i"))] | .[:15][]
+                | [.name, ((.description // "") | gsub("\\s+"; " ") | .[:60])] | @tsv' 2>/dev/null)
+
+        if [[ ${#names[@]} -eq 0 ]]; then
+            warning "Nothing found in LocalAI's gallery." >&2
+            continue
+        fi
+
+        {
+            echo
+            echo -e "${BOLD}Results for \"$query\"${RESET}"
+            echo
+            for i in "${!names[@]}"; do
+                printf "  %2d  %-40s %b%s%b" "$((i + 1))" "${names[$i]}" "$DIM" "${descs[$i]}" "$RESET"
+                model_installed "${names[$i]}" && printf "  %b(installed)%b" "$DIM" "$RESET"
+                echo
+            done
+            echo
+            echo "   0  Back"
+            echo
+        } >&2
+
+        while true; do
+            read -r -p "Select: " choice || return 1
+            [[ "$choice" == "0" ]] && break
+            if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#names[@]} )); then
+                echo "${names[$((choice - 1))]}"
+                return 0
+            fi
+            error "Invalid selection." >&2
+        done
+
+    done
+}
+
+context_length() {
+    get_setting CONTEXT "$CONTEXT_DEFAULT"
+}
+
+current_keep_alive() {
+    get_setting KEEP_ALIVE "$KEEP_ALIVE_DEFAULT"
+}
+
+cpu_priority() {
+    # low (default) | normal | high
+    get_setting CPU_PRIORITY low
+}
+
+cpu_priority_label() {
+    case "$(cpu_priority)" in
+        normal) echo "Normal" ;;
+        high)   echo "High" ;;
+        *)      echo "Low" ;;
+    esac
+}
+
+cpu_shares() {
+
+    # Docker cpu_shares for each priority. On cgroup v2 Docker turns them
+    # into a cpu.weight of ~20 / ~100 / ~500, against the default 100 of
+    # every other service and container: Low gives way to all of them
+    # while they need the CPU, and takes the whole CPU when they don't.
+    case "$(cpu_priority)" in
+        normal) echo 2600 ;;
+        high)   echo 13100 ;;
+        *)      echo 512 ;;
+    esac
+}
+
+cpu_limit() {
+    # Optional hard cap in threads; 0 = none (default).
+    get_setting CPU_LIMIT 0
+}
+
+cpu_limit_label() {
+    if [[ "$(cpu_limit)" == "0" ]]; then
+        echo "none"
+    else
+        echo "$(cpu_limit) of $(nproc) threads"
+    fi
+}
+
+
+ollama_pull_model() {
+
+    # $1 = model. If the pull fails, offer to update Ollama: newer models
+    # often can't be pulled by an older Ollama.
+    local model="$1"
+
+    ol pull "$model" && return 0
+
+    echo
+    warning "Could not download $model with Ollama $(ollama_version)."
+    info "Check the name at https://ollama.com/library -- newer models also need a"
+    info "recent Ollama."
+    echo
+
+    confirm "Update Ollama and try again?" || return 1
+    update_server_image || return 1
+
+    ol pull "$model"
+}
+
+model_size_gb() {
+    # Download size of a model (GB): from the catalogue, else (Ollama)
+    # asked to Ollama's registry; empty when unknown.
+    local entry srv use name size desc
+    for entry in "${MODEL_CATALOG[@]}"; do
+        IFS='|' read -r srv use name size desc <<< "$entry"
+        [[ "$srv" == "$(server_kind)" && "$name" == "$1" ]] && { echo "$size"; return 0; }
+    done
+    [[ "$(server_kind)" == "ollama" ]] && registry_size_gb "$1"
+    return 0
+}
+
+catalog_entries() {
+    # This server's catalogue lines for one use ($1), as "name|size|desc".
+    local entry srv use name size desc
+    for entry in "${MODEL_CATALOG[@]}"; do
+        IFS='|' read -r srv use name size desc <<< "$entry"
+        [[ "$srv" == "$(server_kind)" && "$use" == "$1" ]] && echo "$name|$size|$desc"
+    done
+}
+
+registry_size_gb() {
+
+    # $1 = model[:tag]. Adds up the layers of its manifest in Ollama's
+    # registry. Prints e.g. "3.4", or nothing when it can't be read.
+    local name="${1%%:*}" tag path bytes
+    tag="latest"
+    [[ "$1" == *:* ]] && tag="${1#*:}"
+    [[ "$name" == */* ]] && path="$name" || path="library/$name"
+
+    command -v jq >/dev/null 2>&1 || return 0
+
+    bytes="$(curl -fsSL -m 15 \
+        -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+        "$OLLAMA_REGISTRY/v2/$path/manifests/$tag" 2>/dev/null |
+        jq -r '[.layers[]?.size] | add // empty' 2>/dev/null)"
+
+    [[ "$bytes" =~ ^[0-9]+$ ]] || return 0
+    awk -v b="$bytes" 'BEGIN { printf "%.1f\n", b / 1000000000 }'
+}
+
+library_search() {
+    # $1 = what to look for. Prints matching model names (max 15).
+    curl -fsSL -m 15 --get --data-urlencode "q=$1" "$OLLAMA_SITE/search" 2>/dev/null |
+        grep -oE 'href="/library/[A-Za-z0-9._-]+"' |
+        sed -e 's|^href="/library/||' -e 's|"$||' |
+        awk '!seen[$0]++' | head -n 15
+}
+
+library_tags() {
+
+    # $1 = model name. Prints its main tags (sizes like 4b, latest...),
+    # leaving out the alternative quantizations and cloud-only tags.
+    local re
+    re="$(printf '%s' "$1" | sed 's/[.]/\\./g')"
+
+    curl -fsSL -m 15 "$OLLAMA_SITE/library/$1/tags" 2>/dev/null |
+        grep -oE "href=\"/library/$re:[A-Za-z0-9._-]+\"" |
+        sed -e "s|^href=\"/library/[^:]*:||" -e 's|"$||' |
+        grep -viE '(fp16|bf16|fp8|q[0-9]|mxfp|nvfp|mlx|cloud)' |
+        awk '!seen[$0]++' | head -n 15
+}
+
+search_library_model() {
+
+    # Interactive (menus on stderr): search, pick a model, pick a size.
+    # Prints "model:tag" on stdout; returns 1 to go back.
+    local query choice name tag size mark i
+    local -a names=() tags=()
+
+    while true; do
+
+        echo >&2
+        read -r -p "Search ollama.com (e.g. qwen, coder, vision; Enter goes back): " query || return 1
+        [[ -n "${query// /}" ]] || return 1
+
+        info "Searching..." >&2
+        mapfile -t names < <(library_search "$query")
+
+        if [[ ${#names[@]} -eq 0 ]]; then
+            warning "Nothing found (or ollama.com can't be reached)." >&2
+            read -r -p "Exact model name instead (e.g. qwen3.5:4b, Enter to search again): " name || return 1
+            name="${name// /}"
+            [[ -n "$name" ]] || continue
+            echo "$name"
+            return 0
+        fi
+
+        {
+            echo
+            echo -e "${BOLD}Results for \"$query\"${RESET}"
+            echo
+            for i in "${!names[@]}"; do
+                printf "  %2d  %s" "$((i + 1))" "${names[$i]}"
+                installed_models | grep -q "^${names[$i]}:" && printf "  %b(installed)%b" "$DIM" "$RESET"
+                echo
+            done
+            echo
+            echo "   0  Back"
+            echo
+        } >&2
+
+        while true; do
+            read -r -p "Select: " choice || return 1
+            [[ "$choice" == "0" ]] && break
+            if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#names[@]} )); then
+                break
+            fi
+            error "Invalid selection." >&2
+        done
+        [[ "$choice" == "0" ]] && continue
+
+        name="${names[$((choice - 1))]}"
+
+        info "Reading the sizes of $name..." >&2
+        mapfile -t tags < <(library_tags "$name")
+
+        # No tag list: the default version.
+        if [[ ${#tags[@]} -eq 0 ]]; then
+            echo "$name"
+            return 0
+        fi
+
+        {
+            echo
+            echo -e "${BOLD}$name${RESET}  ${DIM}($(( $(model_budget_mb) / 1024 )) GB for models)${RESET}"
+            echo
+            for i in "${!tags[@]}"; do
+                tag="${tags[$i]}"
+                size="$(registry_size_gb "$name:$tag")"
+                if [[ -z "$size" ]]; then
+                    mark="${DIM}?${RESET}"
+                    size="?"
+                elif model_fits "$size"; then
+                    mark="${GREEN}✓${RESET}"
+                else
+                    mark="${RED}✗${RESET}"
+                fi
+                printf "  %2d  %-28s %6s GB  %b" "$((i + 1))" "$name:$tag" "$size" "$mark"
+                model_installed "$name:$tag" && printf "  %b(installed)%b" "$DIM" "$RESET"
+                echo
+            done
+            echo
+            echo "   0  Back"
+            echo
+        } >&2
+
+        while true; do
+            read -r -p "Select: " choice || return 1
+            [[ "$choice" == "0" ]] && break
+            if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#tags[@]} )); then
+                echo "$name:${tags[$((choice - 1))]}"
+                return 0
+            fi
+            error "Invalid selection." >&2
+        done
+
+    done
+}
+
+model_need_mb() {
+    # RAM a model needs: its size + ~1.5 GB for the context.
+    awk -v s="$1" 'BEGIN { printf "%d", (s + 1.5) * 1024 }'
+}
+
+model_budget_mb() {
+
+    # RAM a model may use: total RAM minus a margin (RAM_RESERVE_PCT,
+    # at least 2 GB) for the system and other services.
+    local total reserve
+    total="$(mem_total_mb)"
+    reserve=$(( total * RAM_RESERVE_PCT / 100 ))
+    (( reserve < 2048 )) && reserve=2048
+    echo $(( total > reserve ? total - reserve : 0 ))
+}
+
+model_fits() {
+    # $1 = size in GB. Fits in this machine (total RAM minus the margin).
+    (( $(model_budget_mb) >= $(model_need_mb "$1") ))
+}
+
+recommended_model() {
+
+    # $1 = use. First model of that use that fits; else the lightest.
+    local name size desc last=""
+    while IFS='|' read -r name size desc; do
+        model_fits "$size" && { echo "$name"; return 0; }
+        last="$name"
+    done < <(catalog_entries "$1")
+    echo "$last"
+}
+
+check_model_fits() {
+
+    # $1 = model. Warns when it is too big for this machine (total RAM
+    # minus the margin) and asks whether to go on.
+    local size need budget
+    size="$(model_size_gb "$1")"
+    [[ -n "$size" ]] || return 0
+
+    need="$(model_need_mb "$size")"
+    budget="$(model_budget_mb)"
+
+    (( budget >= need )) && return 0
+
+    echo
+    warning "$1 needs about $(( (need + 1023) / 1024 )) GB of RAM; this machine has"
+    warning "$(( budget / 1024 )) GB for models ($(( $(mem_total_mb) / 1024 )) GB minus a margin for the system)."
+    info "It would be very slow or fail to load. Pick a smaller model."
+    echo
+    confirm "Download it anyway?"
+}
+
+pick_use() {
+
+    # Prints the chosen use key on stdout, or "other" (menu goes to stderr).
+    local i key label choice
+    local n=${#MODEL_USES[@]}
+
+    {
+        echo "What will you use it for?"
+        echo
+        for i in "${!MODEL_USES[@]}"; do
+            IFS='|' read -r key label <<< "${MODEL_USES[$i]}"
+            if [[ "$key" == "vision" ]]; then
+                server_makes_images && label="Images (create and read pictures)" || label="Images (read pictures)"
+            fi
+            printf "  %d  %s\n" "$((i + 1))" "$label"
+        done
+        echo
+        printf "  %d  %s\n" "$((n + 1))" "$(server_search_label)"
+        echo
+        echo "  0  Back"
+        echo
+    } >&2
+
+    while true; do
+
+        read -r -p "Select: " choice || return 1
+
+        [[ "$choice" == "0" ]] && return 1
+
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= n )); then
+            IFS='|' read -r key label <<< "${MODEL_USES[$((choice - 1))]}"
+            echo "$key"
+            return 0
+        fi
+
+        [[ "$choice" == "$((n + 1))" ]] && { echo "other"; return 0; }
+
+        error "Invalid selection." >&2
+
+    done
+}
+
+pick_model() {
+
+    # Prints the chosen model name on stdout (menus go to stderr).
+    # $1 = prompt title. "0 Back" in the model list goes back to the
+    # use menu; "0 Back" there returns 1 (nothing chosen).
+    local use label key entry name size desc choice custom mark rec width
+    local -a names=() lines=()
+
+    while true; do
+
+        echo >&2
+        echo -e "${BOLD}${1:-Choose a model}${RESET}" >&2
+        echo >&2
+
+        use="$(pick_use)" || return 1
+        names=()
+
+        if [[ "$use" == "other" ]]; then
+            custom="$(server_search_model)" || continue
+            echo "$custom"
+            return 0
+        fi
+
+        for entry in "${MODEL_USES[@]}"; do
+            IFS='|' read -r key label <<< "$entry"
+            [[ "$key" == "$use" ]] && break
+        done
+
+        rec="$(recommended_model "$use")"
+        mapfile -t lines < <(catalog_entries "$use")
+        [[ "$use" == "vision" ]] && label="Images"
+        width=22
+        for entry in "${lines[@]}"; do
+            name="${entry%%|*}"
+            (( ${#name} > width )) && width=${#name}
+        done
+
+        {
+            echo
+            local total free
+            total="$(mem_total_mb)"
+            free="$(mem_available_mb)"
+            echo -e "${BOLD}$label${RESET}"
+            echo -e "${DIM}RAM: $(( total / 1024 )) GB total · $(( (total - free) / 1024 )) GB in use now · $(( free / 1024 )) GB free · $(( $(model_budget_mb) / 1024 )) GB for models${RESET}"
+            echo
+
+            for entry in "${lines[@]}"; do
+                IFS='|' read -r name size desc <<< "$entry"
+                names+=("$name")
+
+                if model_fits "$size"; then
+                    mark="${GREEN}✓${RESET}"
+                else
+                    mark="${RED}✗${RESET}"
+                fi
+
+                printf "  %d  %-${width}s %5s GB  %b  %s" "${#names[@]}" "$name" "$size" "$mark" "$desc"
+                [[ "$name" == "$rec" ]] && printf "  %b← recommended%b" "$GREEN" "$RESET"
+                model_installed "$name" && printf "  %b(installed)%b" "$DIM" "$RESET"
+                echo
+            done
+
+            echo
+            echo "  0  Back"
+            echo
+            echo -e "${DIM}✓ fits in this machine (size + ~1.5 GB, keeping ${RAM_RESERVE_PCT}% of the RAM free)   ✗ too big${RESET}"
+            echo -e "${DIM}Other services use RAM too: with them busy, prefer a model a step lighter.${RESET}"
+            echo
+        } >&2
+
+        while true; do
+            read -r -p "Select: " choice || return 1
+            [[ "$choice" == "0" ]] && break          # back to "What for?"
+            if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#names[@]} )); then
+                echo "${names[$((choice - 1))]}"
+                return 0
+            fi
+            error "Invalid selection." >&2
+        done
+
+    done
+}
+
+# ============================================================
+# Tailscale (remote access, tailnet only)
+# ============================================================
+
+ts_installed() {
+    command -v tailscale >/dev/null 2>&1
+}
+
+ts_running() {
+    tailscale status --json 2>/dev/null | jq -e '.BackendState == "Running"' >/dev/null 2>&1
+}
+
+ts_dns_name() {
+    tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//'
+}
+
+ts_serve_tcp() {
+
+    # $1 = TCP port on the tailnet. Prints where it forwards to, if anything.
+    tailscale serve status --json 2>/dev/null |
+        jq -r --arg p "$1" '.TCP[$p].TCPForward // empty' 2>/dev/null |
+        head -n1
+}
+
+ts_serve_proxy() {
+
+    # $1 = HTTP(S) port on the tailnet. Prints where it proxies to, if anything.
+    tailscale serve status --json 2>/dev/null |
+        jq -r --arg p ":$1" '.Web // {} | to_entries[] | select(.key | endswith($p)) | .value.Handlers["/"].Proxy // empty' 2>/dev/null |
+        head -n1
+}
+
+remote_enabled() {
+    [[ "$(get_setting REMOTE 0)" == "1" ]]
+}
+
+remote_proto() {
+    # Preferred protocol on the tailnet: http (default) | https.
+    # Tailscale already encrypts everything (WireGuard); HTTPS adds a
+    # certificate, which browsers need to install the chat as an app.
+    get_setting REMOTE_PROTO http
+}
+
+serve_proto() {
+    # Protocol of the tailscale serve entry that is actually active.
+    get_setting SERVE_PROTO "$(remote_proto)"
+}
+
+default_serve_port() {
+    # $1 = http | https. HTTP forwards the interface's own port as it is
+    # (like Jellyfin's 8096): http://<tailscale IP or name>:3080.
+    [[ "$1" == "https" ]] && echo 443 || ui_port
+}
+
+remote_url() {
+
+    local name port proto
+    name="$(ts_dns_name)"
+    proto="$(serve_proto)"
+    port="$(get_setting SERVE_PORT "$(default_serve_port "$proto")")"
+
+    [[ -n "$name" ]] || return 1
+
+    if [[ "$proto" == "https" && "$port" == "443" ]]; then
+        echo "https://$name"
+    else
+        echo "$proto://$name:$port"
+    fi
+}
+
+remote_ip_url() {
+
+    # Same address by Tailscale IP (HTTP only: an HTTPS certificate is
+    # only valid for the name).
+    local ip port
+    [[ "$(serve_proto)" == "http" ]] || return 1
+    ip="$(tailscale ip -4 2>/dev/null | head -n1)"
+    [[ -n "$ip" ]] || return 1
+    port="$(get_setting SERVE_PORT "$(ui_port)")"
+
+    echo "http://$ip:$port"
+}
+
+lan_enabled() {
+    # Home network access (like Jellyfin): the interface listens on every
+    # address of this machine, so it's reachable from the LAN and from
+    # Tailscale by IP. Off: it only listens on 127.0.0.1 and Tailscale
+    # forwards the port (tailnet only). MongoDB, Meilisearch and Ollama
+    # always stay on 127.0.0.1.
+    [[ "$(get_setting LAN 1)" == "1" ]]
+}
+
+ui_bind_host() {
+    # Every address only with remote access on and Home network on;
+    # remote access off always means this machine only.
+    if remote_enabled && lan_enabled; then
+        echo "0.0.0.0"
+    else
+        echo "127.0.0.1"
+    fi
+}
+
+lan_ip() {
+    # This machine's address on the home network (the default route's source).
+    ip -4 route get 1.1.1.1 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }'
+}
+
+lan_url() {
+    local ip
+    ip="$(lan_ip)"
+    [[ -n "$ip" ]] || return 1
+    echo "http://$ip:$(ui_port)"
+}
+
+env_set() {
+    # $1 = env file, $2 = key, $3 = value: replaces the line or adds it.
+    local file="$1" key="$2" value="$3" tmp
+    [[ -f "$file" ]] || return 0
+    if grep -q "^$key=" "$file"; then
+        tmp="$(mktemp)"
+        awk -v k="$key" -v v="$value" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$file" > "$tmp" &&
+            cat "$tmp" > "$file"
+        rm -f "$tmp"
+    else
+        echo "$key=$value" >> "$file"
+    fi
+}
+
+remote_show_url() {
+    # The address shown to the user: by Tailscale IP with HTTP (works
+    # even where the name doesn't resolve), by name with HTTPS.
+    remote_ip_url 2>/dev/null || remote_url
+}
+
+local_url() {
+    echo "http://127.0.0.1:$(ui_port)"
+}
+
+install_tailscale() {
+
+    info "Installing Tailscale via its official install script (tailscale.com)."
+    warning "It adds Tailscale's own package repository and runs as root (curl | sh)."
+    echo
+
+    confirm_yes "Continue?" || return 1
+
+    ensure_sudo_cached "Installing Tailscale" || return 1
+
+    if ! curl -fsSL https://tailscale.com/install.sh | sh; then
+        error "Tailscale install failed."
+        return 1
+    fi
+
+    sudo systemctl enable --now tailscaled >/dev/null 2>&1
+    success "Tailscale installed."
+}
+
+ensure_tailscale_up() {
+
+    if ! ts_installed; then
+        warning "Tailscale is not installed."
+        install_tailscale || return 1
+    fi
+
+    if ! command -v jq >/dev/null 2>&1; then
+        ensure_sudo_cached "Installing jq" || return 1
+        pkg_install jq || return 1
+    fi
+
+    ts_running && return 0
+
+    info "Tailscale is not connected: log in with the link it shows."
+    ensure_sudo_cached "Connecting Tailscale" || return 1
+    sudo tailscale up || { error "tailscale up failed."; return 1; }
+
+    ts_running
+}
+
+enable_remote() {
+
+    if ! is_installed; then
+        error "Not installed yet. Run Setup > Install."
+        return 1
+    fi
+
+    ensure_tailscale_up || return 1
+
+    local target proto port alt current
+    proto="$(remote_proto)"
+    port="$(default_serve_port "$proto")"
+
+    if [[ "$proto" == "http" ]] && lan_enabled; then
+
+        # Home network on: the interface already listens on every address,
+        # Tailscale's included -- no forward needed (drop an old one).
+        if [[ "$(ts_serve_tcp "$port")" == "127.0.0.1:$port" ]]; then
+            ensure_sudo_cached "Removing the Tailscale forward (not needed with Home network on)" || return 1
+            sudo tailscale serve --tcp="$port" off >/dev/null 2>&1
+        fi
+
+        save_setting REMOTE 1
+        save_setting SERVE_PROTO http
+        save_setting SERVE_PORT "$port"
+
+        # Listen on every address now (and LibreChat's links follow).
+        write_interface_files "$(default_model)"
+        compose up -d >/dev/null 2>&1 && wait_for_ui >/dev/null
+
+        echo
+        success "Available on your tailnet: $(remote_show_url)"
+        lan_url >/dev/null && success "and on your home network: $(lan_url)"
+        info "The browser shows \"Not secure\": it means no certificate. Through Tailscale"
+        info "the connection is encrypted; on the home network it isn't, like Jellyfin."
+        return 0
+    fi
+
+    if [[ "$proto" == "http" ]]; then
+
+        # HTTP: Tailscale forwards the port as it is (TCP), so it answers
+        # by IP and by name -- like Jellyfin's 8096 -- but only on the
+        # tailnet: the interface itself stays on 127.0.0.1, closed to the LAN.
+        target="127.0.0.1:$port"
+        current="$(ts_serve_tcp "$port")"
+        if [[ -n "$current" && "$current" != "$target" ]]; then
+            error "Tailscale port $port already forwards to $current. Check: sudo tailscale serve status"
+            return 1
+        fi
+
+    else
+
+        target="$(local_url)"
+        alt=8443
+        current="$(ts_serve_proxy "$port")"
+
+        # The port already serves something else (another service): use the alternative.
+        if [[ -n "$current" && "$current" != "$target" ]]; then
+            warning "Tailscale HTTPS port $port already serves $current: using port $alt."
+            port="$alt"
+            current="$(ts_serve_proxy "$port")"
+            if [[ -n "$current" && "$current" != "$target" ]]; then
+                error "Port $alt is also in use ($current). Free one with: sudo tailscale serve status"
+                return 1
+            fi
+        fi
+
+    fi
+
+    ensure_sudo_cached "Publishing $(ui_label) on your tailnet (tailscale serve)" || return 1
+
+    local -a serve_args
+    if [[ "$proto" == "http" ]]; then
+        serve_args=(--bg --tcp="$port" "tcp://$target")
+    else
+        serve_args=(--bg --https="$port" "$target")
+    fi
+
+    if ! sudo tailscale serve "${serve_args[@]}"; then
+        error "tailscale serve failed."
+        if [[ "$proto" == "https" ]]; then
+            info "If it says HTTPS is disabled: open https://login.tailscale.com/admin/dns,"
+            info "enable MagicDNS and HTTPS Certificates, then try again."
+        fi
+        return 1
+    fi
+
+    save_setting REMOTE 1
+    save_setting SERVE_PROTO "$proto"
+    save_setting SERVE_PORT "$port"
+
+    # LibreChat builds its links from DOMAIN_CLIENT / DOMAIN_SERVER (the
+    # IP address when there is one: it works even where the name doesn't
+    # resolve, e.g. Firefox with its own DNS); the files are rewritten and
+    # the interface restarted when anything changed.
+    write_interface_files "$(default_model)"
+    compose up -d >/dev/null 2>&1 && wait_for_ui >/dev/null
+
+    echo
+    success "Available on your tailnet: $(remote_show_url)"
+    info "Only devices logged into your Tailscale can open it."
+
+    if [[ "$proto" == "https" ]]; then
+        info "The first visit may take a few seconds while Tailscale creates the"
+        info "HTTPS certificate."
+    else
+        info "The browser shows \"Not secure\": it means no certificate, the connection"
+        info "is still encrypted by Tailscale."
+    fi
+}
+
+serve_remove() {
+
+    # Removes this script's tailscale serve entry (TCP forward, HTTPS or
+    # the HTTP proxy of earlier versions), as saved in the settings.
+    local port proto
+    proto="$(serve_proto)"
+    port="$(get_setting SERVE_PORT "$(default_serve_port "$proto")")"
+
+    if ts_installed; then
+        if [[ "$(ts_serve_tcp "$port")" == "127.0.0.1:$port" ]]; then
+            ensure_sudo_cached "Removing $(ui_label) from your tailnet (tailscale serve)" || return 1
+            sudo tailscale serve --tcp="$port" off >/dev/null 2>&1 ||
+                warning "Could not remove the tailscale serve entry (check: sudo tailscale serve status)."
+        elif [[ "$(ts_serve_proxy "$port")" == "$(local_url)" ]]; then
+            # An HTTPS entry, or the HTTP one of earlier versions (port 80/8080).
+            ensure_sudo_cached "Removing $(ui_label) from your tailnet (tailscale serve)" || return 1
+            sudo tailscale serve --"$proto"="$port" off >/dev/null 2>&1 ||
+                warning "Could not remove the tailscale serve entry (check: sudo tailscale serve status)."
+        fi
+    fi
+}
+
+disable_remote() {
+
+    # $1 = --keep-down: don't restart the interface (Uninstall, or when
+    # the caller restarts it itself).
+    serve_remove || return 1
+
+    save_setting REMOTE 0
+
+    # Back to listening on 127.0.0.1 only (LibreChat's links follow).
+    if is_installed && [[ "${1:-}" != "--keep-down" ]]; then
+        write_interface_files "$(default_model)"
+        compose up -d >/dev/null 2>&1
+    fi
+
+    success "Remote access disabled (still available on this machine at $(local_url))."
+}
+
+remote_sync() {
+
+    # Keeps Tailscale's entry in line with the settings: moves the HTTP
+    # proxy of earlier versions (port 80, answered by name only) to the
+    # current setup, and adds/drops the TCP forward when Home network is
+    # turned off/on. Runs from Network and Setup > Update; does nothing
+    # when everything already matches.
+    remote_enabled || return 0
+    [[ "$(serve_proto)" == "http" ]] || return 0
+    ts_installed && ts_running || return 0
+
+    local port old tcp
+    port="$(ui_port)"
+    old="$(get_setting SERVE_PORT)"
+    tcp="$(ts_serve_tcp "$port")"
+
+    if [[ -n "$old" && "$old" != "$port" ]] ||
+       { lan_enabled && [[ -n "$tcp" ]]; } ||
+       { ! lan_enabled && [[ -z "$tcp" ]]; }; then
+        info "Updating remote access..."
+        serve_remove >/dev/null || return 1
+        save_setting SERVE_PORT "$port"
+        enable_remote
+    fi
+}
+
+toggle_lan() {
+
+    is_installed || { error "Not installed yet. Run Setup > Install."; return 1; }
+    check_docker || return 1
+
+    if lan_enabled; then
+        echo "Home network: on -- the chat is reachable from your home network and"
+        echo "from Tailscale, like Jellyfin."
+        echo
+        confirm "Turn it off (only through Tailscale)?" || return 0
+        save_setting LAN 0
+    else
+        echo "Home network: off -- the chat is only reachable through Tailscale."
+        echo
+        echo "On: also from any device on your home network, like Jellyfin"
+        echo "(http://$(lan_ip):$(ui_port)). It still needs a login; close sign-ups once"
+        echo "your account exists. On the home network the connection isn't encrypted."
+        echo
+        confirm "Turn it on?" || return 0
+        save_setting LAN 1
+    fi
+
+    if ! remote_enabled; then
+        info "Saved. It applies when remote access is enabled (Network > Enable remote access)."
+        return 0
+    fi
+
+    write_interface_files "$(default_model)"
+
+    if ! compose up -d >/dev/null 2>&1 || ! wait_for_ui; then
+        error "Couldn't restart $(ui_label) (see Server > Logs)."
+        return 1
+    fi
+
+    if lan_enabled; then
+        success "Home network on: $(lan_url)"
+    else
+        success "Home network off."
+    fi
+
+    # Tailscale access follows: no forward needed with it on, one without.
+    remote_sync
+}
+
+switch_protocol() {
+
+    local new
+    [[ "$(remote_proto)" == "https" ]] && new="http" || new="https"
+
+    echo "Current: $(remote_proto | tr '[:lower:]' '[:upper:]')"
+    echo
+    if [[ "$new" == "https" ]]; then
+        echo "HTTPS: no \"Not secure\" warning, the chat can be installed as an app and"
+        echo "the microphone works. Needs MagicDNS + HTTPS Certificates in Tailscale's"
+        echo "admin panel; the machine name appears in public certificate logs."
+    else
+        echo "HTTP: no certificate needed. Still encrypted by Tailscale, but the browser"
+        echo "shows \"Not secure\", it can't be installed as an app and the microphone"
+        echo "doesn't work."
+    fi
+    echo
+
+    confirm "Switch to ${new^^}?" || return 0
+
+    local was_on=0
+    if remote_enabled; then
+        was_on=1
+        disable_remote --keep-down >/dev/null || return 1
+    fi
+
+    save_setting REMOTE_PROTO "$new"
+    save_setting SERVE_PROTO "$new"
+    save_setting SERVE_PORT "$(default_serve_port "$new")"
+
+    if [[ "$was_on" -eq 1 ]]; then
+        enable_remote
+    else
+        success "Protocol: ${new^^} (used when remote access is enabled)."
+    fi
+}
+
+# ============================================================
+# Interface files (docker-compose.yml + config)
+# ============================================================
+
+ollama_service_yaml() {
+
+    local uid gid z
+    uid="$(id -u)"
+    gid="$(id -g)"
+    z="$(volume_label)"
+
+    mkdir -p "$DATA_DIR/ollama"
+
+    # Optional hard cap (Models > CPU limit), on top of the priority.
+    local cap=""
+    [[ "$(cpu_limit)" != "0" ]] && cap=$'\n'"    cpus: \"$(cpu_limit)\""
+
+    cat <<EOF
+  ollama:
+    image: $OLLAMA_IMAGE
+    container_name: $OLLAMA_CONTAINER
+    network_mode: host
+    user: "$uid:$gid"
+    cpu_shares: $(cpu_shares)$cap
+    environment:
+      - OLLAMA_HOST=127.0.0.1:$OLLAMA_PORT
+      - OLLAMA_KEEP_ALIVE=$(current_keep_alive)
+      - OLLAMA_CONTEXT_LENGTH=$(context_length)
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_PARALLEL=1
+      - HOME=/data
+      - OLLAMA_MODELS=/data/models
+    volumes:
+      - ./data/ollama:/data$z
+    restart: unless-stopped
+
+EOF
+}
+
+server_bind_host() {
+    # Only when the server's own page is the client does it listen beyond
+    # 127.0.0.1 (following Remote access / Home network); otherwise the
+    # client is the only way in.
+    if [[ "$(client_kind)" == "builtin" ]]; then
+        ui_bind_host
+    else
+        echo "127.0.0.1"
+    fi
+}
+
+common_limits_yaml() {
+    # CPU priority (and optional hard cap) lines, indented for a service.
+    echo "    cpu_shares: $(cpu_shares)"
+    [[ "$(cpu_limit)" != "0" ]] && echo "    cpus: \"$(cpu_limit)\""
+    return 0
+}
+
+gpu_devices_yaml() {
+    # $1 = "groups" to also add the device groups (non-root containers).
+    gpu_enabled && gpu_available || return 0
+    echo "    devices:"
+    echo "      - /dev/dri:/dev/dri"
+    if [[ "${1:-}" == "groups" ]]; then
+        local gid
+        echo "    group_add:"
+        for gid in $(render_gids); do
+            echo "      - \"$gid\""
+        done
+    fi
+    return 0
+}
+
+llamacpp_service_yaml() {
+
+    # Router mode (no model given): models are downloaded from Hugging
+    # Face into ./data/llamacpp and loaded on demand, one at a time; after
+    # "Keep in memory" without use it sleeps (frees the RAM).
+    local uid gid z image
+    uid="$(id -u)"
+    gid="$(id -g)"
+    z="$(volume_label)"
+    image="$LLAMACPP_IMAGE_CPU"
+    gpu_enabled && image="$LLAMACPP_IMAGE_GPU"
+
+    mkdir -p "$DATA_DIR/llamacpp"
+
+    cat <<EOF
+  llamacpp:
+    image: $image
+    container_name: $LLAMACPP_CONTAINER
+    network_mode: host
+    user: "$uid:$gid"
+$(common_limits_yaml)
+$(gpu_devices_yaml groups)
+    environment:
+      - LLAMA_CACHE=/models
+      - HOME=/models
+    command:
+      - --host
+      - "$(server_bind_host)"
+      - --port
+      - "$LLAMACPP_PORT"
+      - --api-key
+      - "$(server_api_key)"
+      - --ctx-size
+      - "$(context_length)"
+      - --models-max
+      - "1"
+      - --sleep-idle-seconds
+      - "$(keep_alive_seconds)"
+    volumes:
+      - ./data/llamacpp:/models$z
+    restart: unless-stopped
+
+EOF
+}
+
+localai_service_yaml() {
+
+    # LocalAI starts as root only to prepare its folders, then runs as
+    # this user (LOCALAI_UID/GID). One model loaded at a time; the
+    # watchdog stops a model after "Keep in memory" without use.
+    local uid gid z image auth=""
+    uid="$(id -u)"
+    gid="$(id -g)"
+    z="$(volume_label)"
+    image="$LOCALAI_IMAGE_CPU"
+    gpu_enabled && image="$LOCALAI_IMAGE_GPU"
+
+    # Its own web page as the client: accounts (the first one is the
+    # administrator; later sign-ups wait for approval).
+    [[ "$(client_kind)" == "builtin" ]] && auth=$'\n'"      - LOCALAI_AUTH=true"
+
+    mkdir -p "$DATA_DIR/localai/"{models,backends,data,configuration}
+
+    cat <<EOF
+  localai:
+    image: $image
+    container_name: $LOCALAI_CONTAINER
+    network_mode: host
+    init: true
+$(common_limits_yaml)
+$(gpu_devices_yaml)
+    environment:
+      - LOCALAI_ADDRESS=$(server_bind_host):$LOCALAI_PORT
+      - LOCALAI_UID=$uid
+      - LOCALAI_GID=$gid
+      - LOCALAI_API_KEY=$(server_api_key)$auth
+      - LOCALAI_MAX_ACTIVE_BACKENDS=1
+      - LOCALAI_WATCHDOG_IDLE=true
+      - LOCALAI_WATCHDOG_IDLE_TIMEOUT=$(current_keep_alive)
+      - LOCALAI_CONTEXT_SIZE=$(context_length)
+    volumes:
+      - ./data/localai/models:/models$z
+      - ./data/localai/backends:/backends$z
+      - ./data/localai/data:/data$z
+      - ./data/localai/configuration:/configuration$z
+    restart: unless-stopped
+
+EOF
+}
+
+server_service_yaml() {
+    case "$(server_kind)" in
+        llamacpp) llamacpp_service_yaml ;;
+        localai)  localai_service_yaml ;;
+        *)        ollama_service_yaml ;;
+    esac
+}
+
+server_openai_url() {
+    # OpenAI-compatible address of the server, for the clients.
+    echo "$(server_url)/v1"
+}
+
+server_client_key() {
+    # Key the clients send ("ollama" is a placeholder: Ollama needs none).
+    [[ "$(server_kind)" == "ollama" ]] && echo "ollama" || server_api_key
+}
+
+write_builtin_files() {
+
+    # The server's own web page is the client: only the server runs.
+    ensure_app_dir
+    : > "$COMPOSE_FILE"
+    chmod 600 "$COMPOSE_FILE"
+    cat > "$COMPOSE_FILE" <<EOF
+# Generated by ai-manager.sh -- changes are overwritten.
+name: ai
+
+services:
+$(server_service_yaml)
+EOF
+}
+
+write_openwebui_files() {
+
+    # $1 = default model. Host networking, listening on 127.0.0.1 only:
+    # it reaches its Ollama on localhost and only Tailscale publishes it.
+    local model="$1" port secret z
+    port="$(ui_port)"
+    z="$(volume_label)"
+
+    secret="$(get_setting WEBUI_SECRET_KEY)"
+    if [[ -z "$secret" ]]; then
+        secret="$(random_hex 32)"
+        save_setting WEBUI_SECRET_KEY "$secret"
+    fi
+
+    mkdir -p "$DATA_DIR/open-webui"
+
+    # Ollama through its own API; llama.cpp and LocalAI through their
+    # OpenAI-compatible one (LocalAI also makes pictures for it).
+    local backend
+    if [[ "$(server_kind)" == "ollama" ]]; then
+        backend="OLLAMA_BASE_URL=$OLLAMA_URL
+ENABLE_OPENAI_API=false"
+    else
+        backend="ENABLE_OLLAMA_API=false
+ENABLE_OPENAI_API=true
+OPENAI_API_BASE_URL=$(server_openai_url)
+OPENAI_API_KEY=$(server_api_key)"
+        if server_makes_images; then
+            backend="$backend
+ENABLE_IMAGE_GENERATION=true
+IMAGE_GENERATION_ENGINE=openai
+IMAGES_OPENAI_API_BASE_URL=$(server_openai_url)
+IMAGES_OPENAI_API_KEY=$(server_api_key)"
+        fi
+    fi
+
+    cat > "$APP_DIR/open-webui.env" <<EOF
+HOST=$(ui_bind_host)
+PORT=$port
+$backend
+WEBUI_SECRET_KEY=$secret
+DEFAULT_MODELS=$model
+ANONYMIZED_TELEMETRY=false
+SCARF_NO_ANALYTICS=true
+DO_NOT_TRACK=true
+EOF
+    chmod 600 "$APP_DIR/open-webui.env"
+
+    ensure_app_dir
+    : > "$COMPOSE_FILE"
+    chmod 600 "$COMPOSE_FILE"
+    cat > "$COMPOSE_FILE" <<EOF
+# Generated by ai-manager.sh -- changes are overwritten.
+name: ai
+
+services:
+$(server_service_yaml)
+  open-webui:
+    image: $OWUI_IMAGE
+    container_name: ai-open-webui
+    network_mode: host
+    depends_on:
+      - $(server_service)
+    env_file: ./open-webui.env
+    volumes:
+      - ./data/open-webui:/app/backend/data$z
+    restart: unless-stopped
+EOF
+}
+
+librechat_set_domain() {
+
+    # $1 = public URL of LibreChat (Tailscale URL or local URL).
+    local env="$APP_DIR/librechat.env" tmp
+    [[ -f "$env" ]] || return 0
+
+    # Session cookies "secure" (HTTPS only) only when the URL is HTTPS:
+    # otherwise logging in over plain HTTP would loop back to the login page.
+    local secure="false"
+    [[ "$1" == https://* ]] && secure="true"
+
+    grep -q '^SESSION_COOKIE_SECURE=' "$env" || echo "SESSION_COOKIE_SECURE=$secure" >> "$env"
+
+    tmp="$(mktemp)"
+    sed -e "s|^DOMAIN_CLIENT=.*|DOMAIN_CLIENT=$1|" \
+        -e "s|^DOMAIN_SERVER=.*|DOMAIN_SERVER=$1|" \
+        -e "s|^SESSION_COOKIE_SECURE=.*|SESSION_COOKIE_SECURE=$secure|" "$env" > "$tmp" && cat "$tmp" > "$env"
+    rm -f "$tmp"
+}
+
+write_librechat_files() {
+
+    # $1 = default model. Everything on host networking bound to
+    # 127.0.0.1, on ports that don't clash with other services
+    # (MongoDB 27018, Meilisearch 7701). No RAG / vector database:
+    # it would take RAM the models need.
+    local model="$1" port uid gid z domain meili
+    port="$(ui_port)"
+    uid="$(id -u)"
+    gid="$(id -g)"
+    z="$(volume_label)"
+
+    if remote_enabled && remote_url >/dev/null 2>&1; then
+        domain="$(remote_ip_url 2>/dev/null || remote_url)"
+    else
+        domain="$(local_url)"
+    fi
+
+    mkdir -p "$DATA_DIR/librechat/"{mongo,meili,images,uploads,logs,data,skill}
+
+    if [[ ! -f "$APP_DIR/librechat.env" ]]; then
+        meili="$(random_hex 16)"
+        cat > "$APP_DIR/librechat.env" <<EOF
+HOST=$(ui_bind_host)
+PORT=$port
+TRUST_PROXY=1
+NO_INDEX=true
+MONGO_URI=mongodb://127.0.0.1:$LC_MONGO_PORT/LibreChat
+DOMAIN_CLIENT=$domain
+DOMAIN_SERVER=$domain
+SESSION_COOKIE_SECURE=$( [[ "$domain" == https://* ]] && echo true || echo false )
+ENDPOINTS=custom
+CREDS_KEY=$(random_hex 32)
+CREDS_IV=$(random_hex 16)
+JWT_SECRET=$(random_hex 32)
+JWT_REFRESH_SECRET=$(random_hex 32)
+SEARCH=true
+MEILI_NO_ANALYTICS=true
+MEILI_HOST=http://127.0.0.1:$LC_MEILI_PORT
+MEILI_MASTER_KEY=$meili
+ALLOW_EMAIL_LOGIN=true
+ALLOW_REGISTRATION=true
+ALLOW_SOCIAL_LOGIN=false
+ALLOW_SOCIAL_REGISTRATION=false
+ALLOW_PASSWORD_RESET=false
+ALLOW_UNVERIFIED_EMAIL_LOGIN=true
+MIN_PASSWORD_LENGTH=1
+LIBRECHAT_TEMP_CREDENTIALS_PATH=/app/data/.env.temp
+EOF
+        chmod 600 "$APP_DIR/librechat.env"
+    else
+        librechat_set_domain "$domain"
+        env_set "$APP_DIR/librechat.env" HOST "$(ui_bind_host)"
+        # Shortest password LibreChat allows (its default is 8; 0 means 8).
+        env_set "$APP_DIR/librechat.env" MIN_PASSWORD_LENGTH 1
+        meili="$(grep -E '^MEILI_MASTER_KEY=' "$APP_DIR/librechat.env" | cut -d= -f2-)"
+    fi
+
+    # MongoDB asks for a password once librechat_secure_mongo has set
+    # one (MONGO_PASSWORD in librechat.env); until then, no auth.
+    local mongo_auth="--noauth"
+    grep -q '^MONGO_PASSWORD=' "$APP_DIR/librechat.env" && mongo_auth="--auth"
+
+    cat > "$APP_DIR/librechat.yaml" <<EOF
+# Generated by ai-manager.sh -- changes are overwritten.
+version: 1.3.19
+cache: true
+
+endpoints:
+  custom:
+    - name: "$(server_label)"
+      apiKey: "$(server_client_key)"
+      baseURL: "$(server_openai_url)/"
+      models:
+        default: ["$model"]
+        fetch: true
+      titleConvo: true
+      titleModel: "current_model"
+      summarize: false
+      modelDisplayLabel: "$(server_label)"
+EOF
+
+    ensure_app_dir
+    : > "$COMPOSE_FILE"
+    chmod 600 "$COMPOSE_FILE"
+    cat > "$COMPOSE_FILE" <<EOF
+# Generated by ai-manager.sh -- changes are overwritten.
+name: ai
+
+services:
+$(server_service_yaml)
+  librechat:
+    image: $LC_IMAGE
+    container_name: ai-librechat
+    network_mode: host
+    user: "$uid:$gid"
+    depends_on:
+      - $(server_service)
+      - mongodb
+      - meilisearch
+    env_file: ./librechat.env
+    stop_grace_period: 75s
+    volumes:
+      - ./librechat.env:/app/.env:ro$z
+      - ./librechat.yaml:/app/librechat.yaml:ro$z
+      - ./data/librechat/images:/app/client/public/images$z
+      - ./data/librechat/uploads:/app/uploads$z
+      - ./data/librechat/logs:/app/logs$z
+      - ./data/librechat/data:/app/data$z
+      - ./data/librechat/skill:/app/skill$z
+    restart: unless-stopped
+
+  mongodb:
+    image: $MONGO_IMAGE
+    container_name: ai-librechat-mongo
+    network_mode: host
+    user: "$uid:$gid"
+    command: mongod $mongo_auth --bind_ip 127.0.0.1 --port $LC_MONGO_PORT
+    volumes:
+      - ./data/librechat/mongo:/data/db$z
+    restart: unless-stopped
+
+  meilisearch:
+    image: $MEILI_IMAGE
+    container_name: ai-librechat-meili
+    network_mode: host
+    user: "$uid:$gid"
+    environment:
+      - MEILI_HTTP_ADDR=127.0.0.1:$LC_MEILI_PORT
+      - MEILI_NO_ANALYTICS=true
+      - MEILI_MASTER_KEY=$meili
+    volumes:
+      - ./data/librechat/meili:/meili_data$z
+    restart: unless-stopped
+EOF
+}
+
+write_interface_files() {
+    # $1 = default model
+    case "$(client_kind)" in
+        openwebui) write_openwebui_files "$1" ;;
+        builtin)   write_builtin_files ;;
+        *)         write_librechat_files "$1" ;;
+    esac
+}
+
+mongo_exec() {
+    # Runs mongosh's JavaScript ($1) in LibreChat's MongoDB.
+    docker exec ai-librechat-mongo mongosh --quiet --port "$LC_MONGO_PORT" --eval "$1"
+}
+
+wait_for_mongo() {
+    local i
+    for i in $(seq 1 30); do
+        mongo_exec 'db.runCommand({ ping: 1 }).ok' 2>/dev/null | grep -q 1 && return 0
+        sleep 2
+    done
+    return 1
+}
+
+librechat_secure_mongo() {
+
+    # LibreChat's MongoDB only listens on 127.0.0.1, but without a
+    # password any program on this machine could read every chat and
+    # account. Creates a "librechat" user (owner of LibreChat's
+    # database only) and switches LibreChat to it; MongoDB itself is
+    # switched to --auth by the next write_interface_files + up.
+    # Nothing to do for Open WebUI, or when it's already done.
+    # Existing data is kept: the user is added to the running database.
+    [[ "$(ui_kind)" == "librechat" ]] || return 0
+    local env="$APP_DIR/librechat.env" pass tmp
+    [[ -f "$env" ]] || return 0
+    grep -q '^MONGO_PASSWORD=' "$env" && return 0
+
+    info "Protecting LibreChat's database with a password..."
+
+    # The database as it is now (no password yet).
+    compose up -d mongodb >/dev/null 2>&1
+    if ! wait_for_mongo; then
+        warning "LibreChat's database didn't answer: it stays without a password for now"
+        warning "(Setup > Update tries again)."
+        return 1
+    fi
+
+    pass="$(random_hex 24)"     # hex only: safe in the URI and in JavaScript
+
+    if ! mongo_exec "
+        const a = db.getSiblingDB('admin');
+        if (a.getUser('librechat')) {
+            a.updateUser('librechat', { pwd: '$pass' });
+        } else {
+            a.createUser({ user: 'librechat', pwd: '$pass',
+                           roles: [ { role: 'dbOwner', db: 'LibreChat' } ] });
+        }
+        print('ok');" 2>/dev/null | grep -q '^ok$'; then
+        warning "Couldn't create the database user: it stays without a password for now"
+        warning "(Setup > Update tries again)."
+        return 1
+    fi
+
+    tmp="$(mktemp)"
+    sed "s|^MONGO_URI=.*|MONGO_URI=mongodb://librechat:$pass@127.0.0.1:$LC_MONGO_PORT/LibreChat?authSource=admin|" \
+        "$env" > "$tmp" && cat "$tmp" > "$env"
+    rm -f "$tmp"
+    echo "MONGO_PASSWORD=$pass" >> "$env"
+
+    success "Database protected with a password (your chats and accounts are kept)."
+}
+
+registration_open() {
+    grep -q '^ALLOW_REGISTRATION=true' "$APP_DIR/librechat.env" 2>/dev/null
+}
+
+toggle_registration() {
+
+    # LibreChat: who can create an account. Open at install so you can
+    # create yours; close it afterwards.
+    case "$(client_kind)" in
+        openwebui)
+            info "Open WebUI: the first account is the administrator; later sign-ups"
+            info "wait for the administrator's approval (Admin Panel > Users)."
+            return 0
+            ;;
+        builtin)
+            if [[ "$(server_kind)" == "localai" ]]; then
+                info "LocalAI: the first account is the administrator; later sign-ups wait"
+                info "for its approval (Administration > Users, where it can also invite)."
+            else
+                info "llama.cpp has no accounts: its page and API ask for the API key"
+                info "(Server > Status)."
+            fi
+            return 0
+            ;;
+    esac
+
+    is_installed || { error "Not installed yet. Run Setup > Install."; return 1; }
+    check_docker || return 1
+
+    local env="$APP_DIR/librechat.env" new tmp
+
+    if registration_open; then
+        echo "New accounts: open -- anyone who can reach the chat can sign up."
+        echo
+        confirm_yes "Close sign-ups (existing accounts keep working)?" || return 0
+        new=false
+    else
+        echo "New accounts: closed -- only existing accounts can log in."
+        echo
+        confirm "Open sign-ups (e.g. to create an account for someone)?" || return 0
+        new=true
+    fi
+
+    tmp="$(mktemp)"
+    sed "s|^ALLOW_REGISTRATION=.*|ALLOW_REGISTRATION=$new|" "$env" > "$tmp" && cat "$tmp" > "$env"
+    rm -f "$tmp"
+
+    if compose up -d >/dev/null 2>&1 && wait_for_ui; then
+        if [[ "$new" == "false" ]]; then
+            success "Sign-ups closed."
+        else
+            success "Sign-ups open. Close them again once the account is created."
+        fi
+    else
+        error "Couldn't restart LibreChat (see Server > Logs)."
+    fi
+}
+
+default_model() {
+    get_setting DEFAULT_MODEL "$(recommended_model chat)"
+}
+
+wait_for_ui() {
+
+    # The first start of Open WebUI takes a while (it prepares its
+    # database and downloads a small model for document search).
+    local i
+    for i in $(seq 1 90); do
+        curl -fsS -o /dev/null "$(local_url)" 2>/dev/null && return 0
+        sleep 2
+    done
+    return 1
+}
+
+# ============================================================
+# SECTION: server
+# ============================================================
+
+ui_state() {
+    is_installed || { echo "missing"; return; }
+    container_state "$(ui_container)"
+}
+
+print_status_lines() {
+
+    local ver loaded url
+
+    # Server
+    if ! is_installed; then
+        echo -e "Server      ${DIM}○ NOT INSTALLED${RESET}"
+    elif server_running; then
+        ver="$(server_version)"
+        [[ -n "$ver" ]] && ver="${ver#v}" && ver="v$ver"
+        loaded="$(server_loaded_models | paste -sd, -)"
+        if [[ -n "$loaded" ]]; then
+            echo -e "Server      ${GREEN}● ONLINE${RESET}  $(server_label) $ver  ${DIM}in RAM: $loaded${RESET}"
+        elif [[ "$(server_kind)" == "localai" ]]; then
+            echo -e "Server      ${GREEN}● ONLINE${RESET}  $(server_label) $ver"
+        else
+            echo -e "Server      ${GREEN}● ONLINE${RESET}  $(server_label) $ver  ${DIM}no model in RAM${RESET}"
+        fi
+    else
+        echo -e "Server      ${RED}● OFFLINE${RESET}  $(server_label)"
+    fi
+
+    # Client
+    if ! is_installed; then
+        echo -e "Interface   ${DIM}○ NOT INSTALLED${RESET}"
+    elif [[ "$(client_kind)" == "builtin" ]]; then
+        echo -e "Interface   ${GREEN}●${RESET} $(ui_label)"
+    else
+        case "$(ui_state)" in
+            running) echo -e "Interface   ${GREEN}● ONLINE${RESET}  $(ui_label)" ;;
+            restarting) echo -e "Interface   ${YELLOW}● RESTARTING${RESET}  $(ui_label)" ;;
+            *)       echo -e "Interface   ${RED}● OFFLINE${RESET}  $(ui_label)" ;;
+        esac
+    fi
+
+    # Remote access
+    if is_installed; then
+        if remote_enabled && url="$(remote_show_url 2>/dev/null)"; then
+            echo -e "Remote      ${GREEN}●${RESET} $url"
+        else
+            echo -e "Remote      ${DIM}○ off (only $(local_url) on this machine)${RESET}"
+        fi
+    fi
+}
+
+start_server() {
+
+    header "Start"
+
+    is_installed || { error "Not installed yet. Run Setup > Install."; pause; return 1; }
+    check_docker || { pause; return 1; }
+    ensure_server_running || { pause; return 1; }
+
+    info "Starting $(server_label) and $(ui_label)..."
+    if compose up -d; then
+        wait_for_ui && success "$(ui_label) is running." ||
+            warning "$(ui_label) started but isn't answering yet (see Logs)."
+    else
+        error "Could not start $(ui_label)."
+    fi
+
+    pause
+}
+
+stop_server() {
+
+    header "Stop"
+
+    is_installed || { error "Not installed yet."; pause; return 1; }
+    check_docker || { pause; return 1; }
+
+    info "Stopping $(server_label) and $(ui_label)..."
+    compose stop && success "Stopped: their RAM is free for other services."
+
+    pause
+}
+
+restart_server() {
+
+    header "Restart"
+
+    is_installed || { error "Not installed yet."; pause; return 1; }
+    check_docker || { pause; return 1; }
+    ensure_server_running || { pause; return 1; }
+
+    compose restart && wait_for_ui && success "$(ui_label) restarted."
+
+    pause
+}
+
+status_server() {
+
+    header "Status"
+
+    print_status_lines
+
+    echo
+    echo -e "${BOLD}Memory${RESET}"
+    echo "  Free RAM:     $(mem_available_mb) MB of $(mem_total_mb) MB"
+    echo "  Keep in RAM:  $(current_keep_alive) after the last message"
+    echo "  Context:      $(context_length) tokens"
+    echo "  CPU priority: $(cpu_priority_label)"
+    echo "  CPU limit:    $(cpu_limit_label)"
+    server_gpu_capable && echo "  Intel GPU:    $(gpu_enabled && echo on || echo off)"
+
+    if [[ "$(server_kind)" != "ollama" ]]; then
+        echo
+        echo -e "${BOLD}API key${RESET} ${DIM}(for apps that connect to $(server_label))${RESET}"
+        echo "  $(server_api_key)"
+    fi
+
+    if server_running; then
+        echo
+        echo -e "${BOLD}Models${RESET}"
+        server_models_table
+    fi
+
+    local -a ids=()
+    if is_installed && check_docker >/dev/null 2>&1; then
+        mapfile -t ids < <(compose ps -q 2>/dev/null)
+        if [[ ${#ids[@]} -gt 0 ]]; then
+            echo
+            echo -e "${BOLD}Containers${RESET}"
+            docker stats --no-stream --format '  {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}' "${ids[@]}" 2>/dev/null
+        fi
+    fi
+
+    pause
+}
+
+logs_server() {
+
+    is_installed || { header "Logs"; error "Not installed yet."; pause; return 1; }
+    check_docker || { pause; return 1; }
+
+    header "Logs"
+    echo "1  Everything"
+    echo "2  $(server_label)"
+    echo
+    echo "0  Back"
+    echo
+
+    local choice
+    read -r -p "Select: " choice || return
+
+    case "$choice" in
+        1) info "Ctrl+C to exit."; compose logs -f --tail 100 ;;
+        2) info "Ctrl+C to exit."; compose logs -f --tail 100 "$(server_service)" ;;
+        *) return ;;
+    esac
+}
+
+server_menu() {
+
+    local choice
+
+    while true; do
+
+        header "Server"
+
+        print_status_lines
+
+        echo
+        echo "  1  Start"
+        echo "  2  Stop"
+        echo "  3  Restart"
+        echo "  4  Status"
+        echo "  5  Logs"
+        echo
+        echo "  0  Back"
+        echo
+
+        read -r -p "Select: " choice || exit 0
+
+        case "$choice" in
+            1) start_server ;;
+            2) stop_server ;;
+            3) restart_server ;;
+            4) status_server ;;
+            5) logs_server ;;
+            0) return ;;
+            *) invalid_selection ;;
+        esac
+
+    done
+}
+
+server_usage() {
+    echo "Usage: $(basename "$0") server [start|stop|restart|status|logs]"
+    echo
+    echo "  (no argument)  interactive menu"
+    echo "  start          start the server and the web page"
+    echo "  stop           stop both (frees their RAM)"
+    echo "  restart        restart both"
+    echo "  status         server, web page, models and memory"
+    echo "  logs           follow the live logs"
+}
+
+server_dispatch() {
+
+    case "${1:-menu}" in
+        menu)    server_menu ;;
+        start)   start_server ;;
+        stop)    stop_server ;;
+        restart) restart_server ;;
+        status)  status_server ;;
+        logs)    logs_server ;;
+        -h|--help|help) server_usage ;;
+        *)
+            error "Unknown command: $1"
+            echo
+            server_usage
+            exit 1
+            ;;
+    esac
+}
+
+# ============================================================
+# SECTION: models
+# ============================================================
+
+models_ready() {
+    is_installed || { error "Not installed yet. Run Setup > Install."; return 1; }
+    ensure_server_running
+}
+
+print_models() {
+
+    local list
+    list="$(server_models_table)"
+
+    if [[ -n "$list" ]]; then
+        echo -e "${BOLD}Installed${RESET}"
+        echo "$list"
+    else
+        echo -e "${DIM}No models installed.${RESET}"
+    fi
+}
+
+models_download() {
+
+    # $1 = model (optional, from the CLI)
+    header "Download model"
+
+    models_ready || { pause; return 1; }
+
+    local model="${1:-}"
+    if [[ -z "$model" ]]; then
+        model="$(pick_model "Choose a model to download")" || return 0
+    fi
+
+    check_model_fits "$model" || return 0
+
+    echo
+    info "Downloading $model..."
+    if server_pull_model "$model"; then
+        success "$model ready. It appears in $(ui_label) (reload the page)."
+        [[ -z "$(get_setting DEFAULT_MODEL)" ]] && save_setting DEFAULT_MODEL "$model"
+    else
+        error "Could not download $model."
+    fi
+
+    pause
+}
+
+models_remove() {
+
+    # $1 = model (optional, from the CLI)
+    header "Remove model"
+
+    models_ready || { pause; return 1; }
+
+    local model="${1:-}" i choice
+    local -a models=()
+
+    if [[ -z "$model" ]]; then
+
+        mapfile -t models < <(installed_models)
+
+        if [[ ${#models[@]} -eq 0 ]]; then
+            info "No models installed."
+            pause
+            return 0
+        fi
+
+        for i in "${!models[@]}"; do
+            echo "  $((i + 1))  ${models[$i]}"
+        done
+        echo
+        echo "  0  Back"
+        echo
+
+        read -r -p "Select: " choice || return
+        [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#models[@]} )) || return 0
+        model="${models[$((choice - 1))]}"
+
+    fi
+
+    confirm "Remove $model?" || return 0
+
+    if server_rm_model "$model"; then
+        success "$model removed."
+        [[ "$(get_setting DEFAULT_MODEL)" == "$model" ]] &&
+            save_setting DEFAULT_MODEL "$(installed_models | head -n1)"
+    else
+        error "Could not remove $model."
+    fi
+
+    pause
+}
+
+models_test() {
+
+    header "Test model"
+
+    models_ready || { pause; return 1; }
+
+    local -a models=()
+    local i choice model
+
+    mapfile -t models < <(installed_models)
+
+    if [[ ${#models[@]} -eq 0 ]]; then
+        info "No models installed."
+        pause
+        return 0
+    fi
+
+    for i in "${!models[@]}"; do
+        echo "  $((i + 1))  ${models[$i]}"
+    done
+    echo
+    echo "  0  Back"
+    echo
+
+    read -r -p "Select: " choice || return
+    [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#models[@]} )) || return 0
+    model="${models[$((choice - 1))]}"
+
+    echo
+    if model_makes_images "$model"; then
+        info "Loading $model and making a small picture (the first time takes a while)..."
+    else
+        info "Loading $model and asking a short question (the first load takes a moment)..."
+    fi
+    echo
+    server_test_model "$model"
+
+    pause
+}
+
+models_keep_alive() {
+
+    header "Keep in memory"
+
+    models_ready || { pause; return 1; }
+
+    echo "How long a model stays in RAM after the last message. Shorter frees"
+    echo "RAM for other services sooner; longer avoids the wait to load it again."
+    echo
+    echo "Current: $(current_keep_alive)"
+    echo
+    echo "  1  1 minute"
+    echo "  2  5 minutes (default)"
+    echo "  3  15 minutes"
+    echo "  4  1 hour"
+    echo
+    echo "  0  Back"
+    echo
+
+    local choice keep
+    read -r -p "Select: " choice || return
+
+    case "$choice" in
+        1) keep="1m" ;;
+        2) keep="5m" ;;
+        3) keep="15m" ;;
+        4) keep="1h" ;;
+        *) return 0 ;;
+    esac
+
+    save_setting KEEP_ALIVE "$keep"
+    apply_server_settings && success "Models leave RAM after $keep without use."
+    pause
+}
+
+models_context() {
+
+    header "Context size"
+
+    models_ready || { pause; return 1; }
+
+    echo "How much of the conversation the model keeps in mind (in tokens,"
+    echo "~0.75 words each). More context remembers longer chats but takes"
+    echo "more RAM, especially with the large models."
+    echo
+    echo "Current: $(context_length)"
+    echo
+    echo "  1  4K     lightest"
+    echo "  2  8K     (default)"
+    echo "  3  16K"
+    echo "  4  32K    long chats and documents, light models only"
+    echo
+    echo "  0  Back"
+    echo
+
+    local choice ctx
+    read -r -p "Select: " choice || return
+
+    case "$choice" in
+        1) ctx=4096 ;;
+        2) ctx=8192 ;;
+        3) ctx=16384 ;;
+        4) ctx=32768 ;;
+        *) return 0 ;;
+    esac
+
+    save_setting CONTEXT "$ctx"
+    apply_server_settings && success "Context: $ctx tokens."
+    pause
+}
+
+models_cpu_priority() {
+
+    header "CPU priority"
+
+    is_installed || { error "Not installed yet. Run Setup > Install."; pause; return 1; }
+    check_docker || { pause; return 1; }
+
+    echo "Who gets the CPU first when several services need it at once."
+    echo "When nothing else is busy, the server always uses the whole CPU."
+    echo
+    echo "Current: $(cpu_priority_label)"
+    echo
+    echo "  1  Low      gives way to everything else (default)"
+    echo "  2  Normal   shares the CPU equally"
+    echo "  3  High     goes first; other services may slow down while it writes"
+    echo
+    echo "  0  Back"
+    echo
+
+    local choice level
+    read -r -p "Select: " choice || return
+
+    case "$choice" in
+        1) level="low" ;;
+        2) level="normal" ;;
+        3) level="high" ;;
+        *) return 0 ;;
+    esac
+
+    save_setting CPU_PRIORITY "$level"
+    apply_server_settings && success "CPU priority: $(cpu_priority_label)."
+    pause
+}
+
+models_cpu_limit() {
+
+    header "CPU limit"
+
+    is_installed || { error "Not installed yet. Run Setup > Install."; pause; return 1; }
+    check_docker || { pause; return 1; }
+
+    local total choice
+    total="$(nproc 2>/dev/null || echo 2)"
+
+    echo "Optional hard cap on the CPU threads the server may use, even when the"
+    echo "rest of the server is idle (this machine has $total). Usually not needed:"
+    echo "CPU priority already makes it give way to other services."
+    echo
+    echo "Current: $(cpu_limit_label)"
+    echo
+
+    read -r -p "Threads (1-$total, 0 = no limit, Enter keeps the current): " choice || return
+
+    [[ -z "$choice" ]] && return 0
+
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice > total )); then
+        error "Enter a number from 0 to $total."
+        pause
+        return 1
+    fi
+
+    save_setting CPU_LIMIT "$choice"
+    apply_server_settings && success "CPU limit: $(cpu_limit_label)."
+    pause
+}
+
+models_gpu() {
+
+    header "Intel GPU"
+
+    is_installed || { error "Not installed yet. Run Setup > Install."; pause; return 1; }
+    check_docker || { pause; return 1; }
+
+    if ! gpu_available; then
+        error "No GPU device found (/dev/dri/renderD*)."
+        pause
+        return 1
+    fi
+
+    echo "$(server_label) can use the Intel graphics (Vulkan / oneAPI) to answer faster,"
+    echo "mostly the wait before the answer starts. Experimental on integrated"
+    echo "graphics: if models fail to load or it isn't faster, turn it off."
+    echo
+    echo "Current: $(gpu_enabled && echo on || echo off)"
+    echo
+
+    if gpu_enabled; then
+        confirm "Turn it off (CPU only)?" || return 0
+        save_setting GPU 0
+    else
+        confirm "Turn it on?" || return 0
+        save_setting GPU 1
+    fi
+
+    info "Switching the $(server_label) image (it may download)..."
+    write_interface_files "$(default_model)"
+    if compose pull "$(server_service)" >/dev/null 2>&1 && apply_server_settings; then
+        success "Intel GPU $(gpu_enabled && echo on || echo off). Try Models > Test to compare."
+    fi
+    pause
+}
+
+models_menu() {
+
+    local choice
+
+    while true; do
+
+        header "Models"
+
+        if server_running; then
+            print_models
+        else
+            echo -e "Server      ${RED}● OFFLINE${RESET}  $(server_label)"
+        fi
+
+        echo
+        echo "  1  Download"
+        echo "  2  Remove"
+        echo "  3  Test"
+        echo
+        echo "  4  Keep in memory"
+        echo "  5  Context size"
+        echo "  6  CPU priority"
+        echo "  7  CPU limit"
+        server_gpu_capable && echo "  8  Intel GPU (on/off)"
+        echo
+        echo "  0  Back"
+        echo
+
+        read -r -p "Select: " choice || exit 0
+
+        case "$choice" in
+            1) models_download ;;
+            2) models_remove ;;
+            3) models_test ;;
+            4) models_keep_alive ;;
+            5) models_context ;;
+            6) models_cpu_priority ;;
+            7) models_cpu_limit ;;
+            8) if server_gpu_capable; then models_gpu; else invalid_selection; fi ;;
+            0) return ;;
+            *) invalid_selection ;;
+        esac
+
+    done
+}
+
+models_usage() {
+    echo "Usage: $(basename "$0") models [list|pull <model>|rm <model>|test|keep|context|priority|cpu|gpu]"
+    echo
+    echo "  (no argument)  interactive menu"
+    echo "  list           installed models"
+    echo "  pull [model]   download a model (menu without a name)"
+    echo "  rm [model]     remove a model"
+    echo "  test           quick question to a model, with its speed"
+    echo "  keep           how long a model stays in RAM"
+    echo "  context        how much of the chat the model keeps in mind"
+    echo "  priority       CPU priority against other services"
+    echo "  cpu            optional cap on CPU threads"
+    echo "  gpu            Intel GPU on/off (llama.cpp, LocalAI)"
+}
+
+models_dispatch() {
+
+    case "${1:-menu}" in
+        menu) models_menu ;;
+        list) models_ready >/dev/null && print_models ;;
+        pull) models_download "${2:-}" ;;
+        rm)   models_remove "${2:-}" ;;
+        test) models_test ;;
+        keep) models_keep_alive ;;
+        context)  models_context ;;
+        priority) models_cpu_priority ;;
+        cpu)  models_cpu_limit ;;
+        gpu)  models_gpu ;;
+        -h|--help|help) models_usage ;;
+        *)
+            error "Unknown command: $1"
+            echo
+            models_usage
+            exit 1
+            ;;
+    esac
+}
+
+# ============================================================
+# SECTION: network
+# ============================================================
+
+network_status() {
+
+    if ! ts_installed; then
+        echo -e "Tailscale   ${DIM}○ NOT INSTALLED${RESET}"
+    elif ts_running; then
+        echo -e "Tailscale   ${GREEN}● CONNECTED${RESET}  $(ts_dns_name)"
+    else
+        echo -e "Tailscale   ${RED}● DISCONNECTED${RESET}"
+    fi
+
+    if remote_enabled && remote_url >/dev/null 2>&1; then
+        echo -e "Remote      ${GREEN}●${RESET} $(remote_show_url)"
+    else
+        echo -e "Remote      ${DIM}○ off${RESET}"
+    fi
+
+    if ! remote_enabled; then
+        echo -e "Home        ${DIM}○ off (remote access is off)${RESET}"
+    elif lan_enabled; then
+        echo -e "Home        ${GREEN}●${RESET} $(lan_url 2>/dev/null || echo "on")"
+    else
+        echo -e "Home        ${DIM}○ off (only through Tailscale)${RESET}"
+    fi
+
+    echo -e "Protocol    $(remote_proto | tr '[:lower:]' '[:upper:]')"
+    echo -e "Local       $(local_url)"
+
+    if [[ "$(ui_kind)" == "librechat" ]] && is_installed; then
+        if registration_open; then
+            echo -e "Sign-ups    ${YELLOW}● open${RESET}  ${DIM}(close them once your account exists)${RESET}"
+        else
+            echo -e "Sign-ups    ${GREEN}● closed${RESET}"
+        fi
+    fi
+}
+
+network_menu() {
+
+    local choice
+
+    # Earlier versions' HTTP address: move it to the new one (asks for
+    # sudo, so it runs here in the open, not inside a pipe).
+    local before
+    before="$(get_setting SERVE_PORT)"
+    remote_sync
+    [[ "$(get_setting SERVE_PORT)" != "$before" ]] && pause
+
+    while true; do
+
+        header "Network"
+
+        network_status
+
+        echo
+        echo "  1  Enable remote access"
+        echo "  2  Disable remote access"
+        echo
+        echo "  3  Home network (on/off)"
+        echo "  4  Protocol (HTTP/HTTPS)"
+        echo "  5  Sign-ups (open/closed)"
+        echo
+        echo "  0  Back"
+        echo
+
+        read -r -p "Select: " choice || exit 0
+
+        case "$choice" in
+            1) header "Enable remote access"; enable_remote; pause ;;
+            2) header "Disable remote access"; disable_remote; pause ;;
+            3) header "Home network"; toggle_lan; pause ;;
+            4) header "Protocol"; switch_protocol; pause ;;
+            5) header "Sign-ups"; toggle_registration; pause ;;
+            0) return ;;
+            *) invalid_selection ;;
+        esac
+
+    done
+}
+
+network_usage() {
+    echo "Usage: $(basename "$0") network [enable|disable|home|protocol|signups|status]"
+    echo
+    echo "  (no argument)  interactive menu"
+    echo "  enable         publish the interface on your tailnet (HTTP by default)"
+    echo "  disable        stop publishing it"
+    echo "  home           home network access on/off (like Jellyfin)"
+    echo "  protocol       switch between HTTP and HTTPS"
+    echo "  signups        open or close new LibreChat accounts"
+    echo "  status         Tailscale and the access URLs"
+}
+
+network_dispatch() {
+
+    case "${1:-menu}" in
+        menu)    network_menu ;;
+        enable)  enable_remote ;;
+        disable) disable_remote ;;
+        home)     toggle_lan ;;
+        protocol) switch_protocol ;;
+        signups)  toggle_registration ;;
+        status)  network_status ;;
+        -h|--help|help) network_usage ;;
+        *)
+            error "Unknown command: $1"
+            echo
+            network_usage
+            exit 1
+            ;;
+    esac
+}
+
+# ============================================================
+# SECTION: setup
+# ============================================================
+
+choose_server() {
+
+    local choice
+
+    echo "Which server? (it runs the models)"
+    echo
+    echo "  1  Ollama      chat and code; easiest to download and manage models (default)"
+    echo "  2  llama.cpp   chat and code; lightest, can use the Intel graphics"
+    echo "  3  LocalAI     all in one: chat, code and creating pictures; heavier"
+    echo
+    read -r -p "Select [1]: " choice || return 1
+
+    case "${choice:-1}" in
+        1) save_setting SERVER ollama ;;
+        2) save_setting SERVER llamacpp ;;
+        3) save_setting SERVER localai ;;
+        *) error "Invalid selection."; return 1 ;;
+    esac
+}
+
+choose_client() {
+
+    local choice n=2
+
+    echo "Which web page do you chat in?"
+    echo
+    echo "  1  LibreChat    full chat app with accounts (default)"
+    echo "  2  Open WebUI   lighter chat app with accounts"
+    if server_has_web; then
+        n=3
+        if [[ "$(server_kind)" == "localai" ]]; then
+            echo "  3  LocalAI's own web page   chat, pictures and model gallery, with accounts"
+        else
+            echo "  3  llama.cpp's own web page   simple chat, protected by an API key"
+        fi
+    fi
+    echo
+    read -r -p "Select [1]: " choice || return 1
+
+    case "${choice:-1}" in
+        1) save_setting CLIENT librechat; save_setting UI_PORT "$LC_PORT_DEFAULT" ;;
+        2) save_setting CLIENT openwebui; save_setting UI_PORT "$OWUI_PORT_DEFAULT" ;;
+        3)
+            if [[ "$n" -eq 3 ]]; then
+                save_setting CLIENT builtin
+                save_setting UI_PORT "$(server_port)"
+            else
+                error "Invalid selection."
+                return 1
+            fi
+            ;;
+        *) error "Invalid selection."; return 1 ;;
+    esac
+}
+
+choose_gpu() {
+
+    server_gpu_capable && gpu_available || return 0
+
+    echo "This machine has a graphics chip $(server_label) can use (Intel, experimental)."
+    echo "It can make answers start sooner; if something fails, turn it off later"
+    echo "in Models > Intel GPU."
+    echo
+    if confirm "Use the Intel GPU?"; then
+        save_setting GPU 1
+    else
+        save_setting GPU 0
+    fi
+}
+
+install_server() {
+
+    header "Install"
+
+    if is_installed; then
+        warning "Already installed ($(server_label) + $(ui_label)). To switch, Uninstall first."
+        pause
+        return 0
+    fi
+
+    case "$(distro_family)" in
+        debian|fedora|arch) ;;
+        *) warning "Untested distribution: Debian, Fedora, Arch and derivatives are supported." ;;
+    esac
+
+    echo "This installs, all in Docker:"
+    echo "  - a server that runs the models (independent of any other AI service)"
+    echo "  - a web page to chat in, and a first model"
+    echo "  - optional access from your home network and through Tailscale"
+    echo
+
+    # 1. Server, client, GPU
+    choose_server || { rm -f "$SETTINGS_FILE"; pause; return 1; }
+    echo
+    choose_client || { rm -f "$SETTINGS_FILE"; pause; return 1; }
+    echo
+    choose_gpu
+
+    local port
+    local -a ports=("$(server_port)")
+    [[ "$(client_kind)" != "builtin" ]] && ports+=("$(ui_port)")
+    [[ "$(ui_kind)" == "librechat" ]] && ports+=("$LC_MONGO_PORT" "$LC_MEILI_PORT")
+    for port in "${ports[@]}"; do
+        if command -v ss >/dev/null 2>&1 && port_in_use "$port"; then
+            error "Port $port is already in use by another program."
+            rm -f "$SETTINGS_FILE"
+            pause
+            return 1
+        fi
+    done
+
+    # 2. Dependencies + Docker
+    echo
+    install_dependencies
+    case $? in
+        0) ;;
+        2)
+            warning "Log out and back in (or reboot) so the docker group applies,"
+            warning "then run Setup > Install again."
+            pause
+            return 1
+            ;;
+        *) pause; return 1 ;;
+    esac
+
+    # 3. First model (chosen now, downloaded once the server is up)
+    echo
+    local model
+    while true; do
+        if model="$(pick_model "Choose the first model")"; then
+            check_model_fits "$model" && break
+            continue
+        fi
+        model=""
+        echo
+        if confirm "Continue the install without a model (add one later from Models > Download)?"; then
+            break
+        fi
+        info "Install cancelled -- nothing was set up."
+        rm -f "$SETTINGS_FILE"
+        pause
+        return 1
+    done
+    [[ -n "$model" ]] && save_setting DEFAULT_MODEL "$model"
+
+    # 4. Containers
+    echo
+    info "Setting up $(server_label) and $(ui_label)..."
+    write_interface_files "$(default_model)"
+
+    info "Downloading the images (the first time takes a few minutes)..."
+    if ! compose pull; then
+        error "Could not download the images."
+        pause
+        return 1
+    fi
+
+    ensure_server_running || { pause; return 1; }
+    success "$(server_label) running (CPU priority: $(cpu_priority_label)$(gpu_enabled && echo ", Intel GPU on"))."
+
+    # 5. Model
+    if [[ -n "$model" ]]; then
+        echo
+        info "Downloading $model..."
+        if server_pull_model "$model"; then
+            success "$model ready."
+        else
+            warning "Model not downloaded: add one later from Models > Download."
+        fi
+    fi
+
+    # 6. Interface
+    echo
+    if ! compose up -d; then
+        error "Could not start $(ui_label)."
+        pause
+        return 1
+    fi
+
+    info "Waiting for $(ui_label) to answer..."
+    if wait_for_ui; then
+        success "$(ui_label) is running at $(local_url)."
+    else
+        warning "$(ui_label) isn't answering yet: check Server > Logs."
+    fi
+
+    if librechat_secure_mongo; then
+        write_interface_files "$(default_model)"
+        compose up -d >/dev/null 2>&1 && wait_for_ui >/dev/null
+    fi
+
+    # 7. Remote access
+    echo
+    if confirm_yes "Enable access from other devices (home network and Tailscale)?"; then
+        enable_remote || warning "Enable it later from Network."
+    fi
+
+    echo
+    success "Done."
+    echo
+    if remote_enabled && remote_url >/dev/null 2>&1; then
+        info "Open $(remote_show_url) on your phone (with Tailscale connected)."
+        if lan_enabled && lan_url >/dev/null; then
+            info "At home, also $(lan_url)."
+        fi
+        if [[ "$(serve_proto)" == "https" ]]; then
+            info "In the browser menu, \"Add to Home screen\" installs it as an app."
+        else
+            info "In the browser menu, \"Add to Home screen\" adds a shortcut to it."
+        fi
+    else
+        info "Open $(local_url) on this machine."
+    fi
+    case "$(client_kind)" in
+        librechat)
+            info "The first account you create is the administrator. Then close sign-ups"
+            info "in Network > Sign-ups, so nobody else can create one."
+            ;;
+        openwebui)
+            info "The first account you create is the administrator; later sign-ups wait"
+            info "for its approval."
+            ;;
+        builtin)
+            if [[ "$(server_kind)" == "localai" ]]; then
+                info "The first account you create is the administrator; later sign-ups wait"
+                info "for its approval."
+            else
+                info "The page asks for this API key (also in Server > Status):"
+                echo "    $(server_api_key)"
+            fi
+            ;;
+    esac
+
+    pause
+}
+
+update_server() {
+
+    header "Update"
+
+    # The main menu's background check uses git too: let it finish.
+    update_check_wait
+
+    # First the script itself: if it updates, it re-opens and comes
+    # back here (AM_SELF_UPDATED set) to carry on.
+    if [[ -n "${AM_SELF_UPDATED:-}" ]]; then
+        unset AM_SELF_UPDATED
+        success "Script updated."
+    else
+        self_update_run
+    fi
+    echo
+
+    is_installed || { error "Not installed yet."; pause; return 1; }
+    check_docker || { pause; return 1; }
+
+    librechat_secure_mongo || true
+
+    info "Updating $(server_label) and $(ui_label)..."
+    write_interface_files "$(default_model)"
+
+    if compose pull && compose up -d; then
+        wait_for_server && wait_for_ui &&
+            success "Updated: $(server_label) $(server_version), $(ui_label)."
+        docker image prune -f >/dev/null 2>&1
+    else
+        error "Could not update."
+    fi
+
+    remote_sync
+
+    pause
+}
+
+uninstall_server() {
+
+    header "Uninstall"
+
+    if ! is_installed && [[ ! -d "$APP_DIR" ]]; then
+        info "Nothing to uninstall."
+        pause
+        return 0
+    fi
+
+    local label answer
+    label="$(ui_label)"
+
+    echo "This removes completely:"
+    echo "  - $(server_label), $label, their containers and images"
+    echo "  - all models, chats, accounts and settings ($APP_DIR)"
+    echo "  - the Tailscale remote access entry"
+    echo
+    echo "Any other AI service on this machine (e.g. AzerothCore's Ollama) is not touched."
+    echo
+
+    read -r -p "Type DELETE to confirm: " answer
+    [[ "$answer" == "DELETE" ]] || { info "Cancelled."; pause; return 0; }
+
+    echo
+
+    # Tailscale serve entry
+    if remote_enabled; then
+        disable_remote --keep-down >/dev/null 2>&1 || warning "Check: sudo tailscale serve status"
+    fi
+
+    # Containers, data and images. Open WebUI runs as root, so its files
+    # are deleted from inside a container (no sudo needed).
+    if check_docker >/dev/null 2>&1 && [[ -f "$COMPOSE_FILE" ]]; then
+
+        compose down --remove-orphans >/dev/null 2>&1
+
+        if [[ "$(ui_kind)" == "openwebui" && -d "$DATA_DIR/open-webui" ]]; then
+            docker run --rm -v "$DATA_DIR:/d$(volume_label)" --entrypoint sh "$OWUI_IMAGE" \
+                -c 'rm -rf /d/open-webui' >/dev/null 2>&1
+        fi
+
+        compose down --rmi all --volumes >/dev/null 2>&1
+        success "Containers and images removed."
+    fi
+
+    if ! rm -rf "$APP_DIR" 2>/dev/null; then
+        ensure_sudo_cached "Deleting files owned by root in $APP_DIR" &&
+            sudo rm -rf "$APP_DIR"
+    fi
+    [[ -d "$APP_DIR" ]] && error "Could not delete $APP_DIR." || success "Models and data removed."
+
+    echo
+    success "Uninstalled. Docker and Tailscale stay installed (other services use them)."
+
+    pause
+}
+
+setup_menu() {
+
+    local choice rc just_updated=0 had_updates
+
+    # Re-opened after the script updated itself from Setup > Update:
+    # carry on with the update.
+    if [[ -n "${AM_SELF_UPDATED:-}" ]]; then
+        update_server
+        update_check_refresh
+        [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
+    fi
+
+    # Opened straight from the command line: start the check here.
+    [[ -z "$UPDATE_CHECK_STATE" ]] && update_check_start
+
+    while true; do
+
+        update_check_poll
+
+        header "Setup"
+
+        if is_installed; then
+            echo -e "Status   ${GREEN}● installed${RESET} ($(ui_label))"
+        else
+            echo -e "Status   ${DIM}○ not installed${RESET}"
+        fi
+
+        update_status_line "Updates  " "$just_updated"
+
+        echo
+        echo "  1  Update"
+        echo
+        echo "  2  Install"
+        echo "  3  Uninstall"
+        echo
+        echo "  0  Back"
+        echo
+
+        menu_read
+        rc=$?
+        [[ "$rc" -eq 1 ]] && exit 0
+        [[ "$rc" -eq 2 ]] && continue
+        choice="$MENU_CHOICE"
+
+        just_updated=0
+        had_updates="$UPDATE_SUMMARY"
+
+        case "$choice" in
+            1)
+                update_server
+                update_check_refresh
+                [[ -n "$had_updates" && -z "$UPDATE_SUMMARY" ]] && just_updated=1
+                ;;
+            2)
+                install_server
+                update_check_refresh
+                ;;
+            3)
+                uninstall_server
+                update_check_refresh
+                ;;
+            0) return ;;
+            *) invalid_selection ;;
+        esac
+
+    done
+}
+
+setup_usage() {
+    echo "Usage: $(basename "$0") setup [install|update|uninstall]"
+    echo
+    echo "  (no argument)   interactive menu"
+    echo "  install         Docker, a server, a web page, a model and home/Tailscale access"
+    echo "  update          the script itself, then the latest server and web page images"
+    echo "  uninstall       remove everything"
+}
+
+setup_dispatch() {
+
+    case "${1:-menu}" in
+        menu)      setup_menu ;;
+        install)   install_server ;;
+        update)    update_server ;;
+        uninstall) uninstall_server ;;
+        -h|--help|help) setup_usage ;;
+        *)
+            error "Unknown setup command: $1"
+            echo
+            setup_usage
+            exit 1
+            ;;
+    esac
+}
+
+# ============================================================
+# Script self-update
+#
+# The script updates itself from its GitHub repository (branch
+# main), only when asked: first step of Setup > Update. Runs without
+# a keyboard never check or update.
+#
+# - If the script's folder is a git clone of the repository (the
+#   README's install), it's updated with git (fast-forward only;
+#   refused on local changes).
+# - Otherwise the repository is kept in a small hidden cache
+#   ($SELF_UPDATE_CACHE). The new version is written to a temp file
+#   next to the script, checked (complete, bash -n), the old one is
+#   kept as .bak, and the new one swapped in with a single mv -- a
+#   running copy keeps reading the old file.
+# - Then the script re-opens itself and carries on with the update.
+# - No connection to GitHub: it says so and carries on.
+#
+# Every time the main menu opens (or Setup, opened from the command
+# line), a background job fetches the repository (git fetch only,
+# nothing is changed). The main and Setup menus show "Updates ●
+# checking..." and redraw themselves once when it's done: "Updates ●
+# script" when there's a new version; without a connection the line
+# just goes away.
+# ============================================================
+
+SELF_UPDATE_REPO="https://github.com/miqcasrag/ai-manager.git"
+SELF_UPDATE_BRANCH="main"
+SELF_UPDATE_FILE="ai-manager.sh"      # its name in the repository
+SELF_UPDATE_CACHE="$SCRIPT_DIR/.ai-update.git"
+SELF_UPDATE_TIMEOUT=60
+
+SELF_UPDATE_COMMITS=()
+SELF_UPDATE_KNOWN=1
+
+UPDATE_CHECK_STATE=""     # "" (not started) / checking / done
+UPDATE_CHECK_PID=""
+UPDATE_CHECK_DIR=""
+UPDATE_SUMMARY=""         # "script" when a new version is available
+
+strip_control() {
+    # Text from outside (commit messages) without control characters,
+    # so it can't send escape codes to the terminal. Keeps tabs and
+    # new lines.
+    tr -d '\000-\010\013-\037\177'
+}
+
+update_git() {
+    # $1 = timeout in seconds, then git's arguments, for anything that
+    # goes to GitHub. Never prompts (a missing/private repository fails
+    # instead of asking for a password) and never waits longer than
+    # the timeout.
+    local secs="$1"
+    shift
+    GIT_TERMINAL_PROMPT=0 timeout "$secs" git "$@" < /dev/null
+}
+
+update_pager() {
+    # Shows stdin with less (q goes back), or just prints it.
+    if [[ -t 1 ]] && command -v less > /dev/null 2>&1; then
+        { cat; echo "(q to go back)"; } | less -R
+    else
+        cat
+    fi
+}
+
+update_ask() {
+    # $1 = what ("Update $1?"), then optionally a command that prints
+    # every change: then "l" shows them (and asks again).
+    # Returns 0 = yes (Enter too), 1 = no, 2 = no answer (input ended).
+    local what="$1" answer prompt
+    shift
+
+    if [[ "$#" -gt 0 ]]; then
+        prompt="Update $what? [Y/n, l = list all changes] "
+    else
+        prompt="Update $what? [Y/n] "
+    fi
+
+    while true; do
+        read -r -p "$prompt" answer || return 2
+        if [[ "$#" -gt 0 && "$answer" =~ ^[Ll]$ ]]; then
+            "$@" | update_pager
+            continue
+        fi
+        [[ -z "$answer" || "$answer" =~ ^[Yy] ]] && return 0
+        return 1
+    done
+}
+
+self_update_is_clone() {
+    # The script's own folder is a git clone of the repository.
+    local dir url
+    dir="$(dirname -- "$SCRIPT_PATH")"
+    [[ -d "$dir/.git" ]] || return 1
+    url="$(git -C "$dir" remote get-url origin 2>/dev/null)" || return 1
+    [[ "$url" == *miqcasrag/ai-manager* ]] || return 1
+    git -C "$dir" ls-files --error-unmatch -- "$(basename -- "$SCRIPT_PATH")" > /dev/null 2>&1
+}
+
+self_update_gitdir() {
+    # Prints the git option that points at the repository to read:
+    # the script's own clone, or the hidden cache.
+    if self_update_is_clone; then
+        printf '%s\n' "--git-dir=$(dirname -- "$SCRIPT_PATH")/.git"
+    else
+        printf '%s\n' "--git-dir=$SELF_UPDATE_CACHE"
+    fi
+}
+
+self_update_fetch() {
+    # $1 = timeout in seconds. Brings the latest version from GitHub
+    # into origin/main. Returns 1 when it can't be reached.
+    local secs="$1" gitdir
+
+    command -v git > /dev/null 2>&1 || return 1
+
+    if ! self_update_is_clone && [[ ! -d "$SELF_UPDATE_CACHE" ]]; then
+        git init --quiet --bare "$SELF_UPDATE_CACHE" > /dev/null 2>&1 || return 1
+    fi
+
+    gitdir="$(self_update_gitdir)"
+
+    update_git "$secs" "$gitdir" fetch --quiet "$SELF_UPDATE_REPO" \
+        "+refs/heads/$SELF_UPDATE_BRANCH:refs/remotes/origin/$SELF_UPDATE_BRANCH"
+}
+
+self_update_status() {
+    # Compares this copy with origin/main (no network). Fills
+    # SELF_UPDATE_COMMITS with the new changes ("abc1234  2026-12-16
+    # message") and SELF_UPDATE_KNOWN (0 = this copy doesn't match
+    # any published version, e.g. edited by hand).
+    # Returns 0 = update available, 1 = up to date, 2 = can't tell.
+    local gitdir ref="origin/$SELF_UPDATE_BRANCH" local_blob remote_blob
+    local line commit="" base=""
+
+    SELF_UPDATE_COMMITS=()
+    SELF_UPDATE_KNOWN=1
+
+    command -v git > /dev/null 2>&1 || return 2
+
+    gitdir="$(self_update_gitdir)"
+
+    git "$gitdir" rev-parse --verify --quiet "$ref" > /dev/null 2>&1 || return 2
+
+    if self_update_is_clone; then
+
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log --format='%h  %ad  %s' --date=short "HEAD..$ref" 2>/dev/null | strip_control
+        )
+
+        [[ "${#SELF_UPDATE_COMMITS[@]}" -gt 0 ]] && return 0
+        return 1
+    fi
+
+    remote_blob="$(git "$gitdir" rev-parse --verify --quiet "$ref:$SELF_UPDATE_FILE" 2>/dev/null)" || return 2
+    local_blob="$(git hash-object --no-filters -- "$SCRIPT_PATH" 2>/dev/null)" || return 2
+
+    [[ "$local_blob" == "$remote_blob" ]] && return 1
+
+    # Which published version is this copy? Walk the file's history
+    # (newest first) for the commit whose version matches it.
+    while IFS= read -r line; do
+        if [[ "$line" == C\ * ]]; then
+            commit="${line#C }"
+        elif [[ "$line" == :* ]]; then
+            line="${line%%$'\t'*}"
+            read -r _ _ _ line _ <<< "$line"
+            if [[ "$line" == "$local_blob" ]]; then
+                base="$commit"
+                break
+            fi
+        fi
+    done < <(git "$gitdir" log --format='C %H' --raw --no-abbrev "$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null)
+
+    if [[ -n "$base" ]]; then
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log --format='%h  %ad  %s' --date=short "$base..$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null | strip_control
+        )
+    else
+        SELF_UPDATE_KNOWN=0
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log -n 5 --format='%h  %ad  %s' --date=short "$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null | strip_control
+        )
+    fi
+
+    return 0
+}
+
+self_update_check_file() {
+    # $1 = downloaded script: not empty, starts with the shebang, ends
+    # with the final "esac" (so it isn't cut short), no syntax errors.
+    local f="$1"
+    [[ -s "$f" ]] || return 1
+    [[ "$(head -n 1 "$f")" == "#!/usr/bin/env bash" ]] || return 1
+    [[ "$(grep -v '^[[:space:]]*$' "$f" | tail -n 1)" == "esac" ]] || return 1
+    bash -n "$f" 2> /dev/null
+}
+
+self_update_apply() {
+    # Puts origin/main in place. Returns 1 (nothing changed) on any
+    # problem.
+    local dir name gitdir tmp new
+    dir="$(dirname -- "$SCRIPT_PATH")"
+    name="$(basename -- "$SCRIPT_PATH")"
+    gitdir="$(self_update_gitdir)"
+
+    if self_update_is_clone; then
+
+        # core.fileMode=false: "chmod +x" after cloning isn't a local
+        # change; the executable bit is put back after the update.
+        if [[ -n "$(git -C "$dir" -c core.fileMode=false status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+            warning "The script's folder has local changes:"
+            echo
+            git -C "$dir" -c core.fileMode=false status --short --untracked-files=no
+            echo
+            error "Script update cancelled to avoid overwriting them."
+            return 1
+        fi
+
+        if [[ "$(git -C "$dir" symbolic-ref --short HEAD 2>/dev/null)" != "$SELF_UPDATE_BRANCH" ]]; then
+            error "The script's folder isn't on the $SELF_UPDATE_BRANCH branch -- script update cancelled."
+            return 1
+        fi
+
+        tmp="$(mktemp)" || return 1
+        if ! git "$gitdir" show "origin/$SELF_UPDATE_BRANCH:$name" > "$tmp" 2>/dev/null ||
+           ! self_update_check_file "$tmp"; then
+            rm -f "$tmp"
+            error "The new version didn't pass the checks -- script not changed."
+            return 1
+        fi
+        rm -f "$tmp"
+
+        local was_exec=0
+        [[ -x "$SCRIPT_PATH" ]] && was_exec=1
+
+        if ! git -C "$dir" -c core.fileMode=false merge --ff-only --quiet "origin/$SELF_UPDATE_BRANCH"; then
+            error "git couldn't update the script (your copy has its own commits?) -- script not changed."
+            return 1
+        fi
+
+        [[ "$was_exec" -eq 1 ]] && chmod +x "$SCRIPT_PATH" 2> /dev/null
+
+        return 0
+    fi
+
+    new="$dir/.$name.new"
+
+    if ! git "$gitdir" show "origin/$SELF_UPDATE_BRANCH:$SELF_UPDATE_FILE" > "$new" 2>/dev/null ||
+       ! self_update_check_file "$new"; then
+        rm -f "$new"
+        error "The new version didn't pass the checks -- script not changed."
+        return 1
+    fi
+
+    chmod --reference="$SCRIPT_PATH" "$new" 2> /dev/null || chmod 755 "$new"
+
+    if ! cp -p -- "$SCRIPT_PATH" "$SCRIPT_PATH.bak"; then
+        rm -f "$new"
+        error "Couldn't save the current version as $name.bak -- script not changed."
+        return 1
+    fi
+
+    if ! mv -f -- "$new" "$SCRIPT_PATH"; then
+        rm -f "$new"
+        error "Couldn't replace the script -- script not changed."
+        return 1
+    fi
+
+    info "Previous version kept as $name.bak"
+    return 0
+}
+
+self_update_list_all() {
+    # "l" at the script's question: every new change.
+    local line n="${#SELF_UPDATE_COMMITS[@]}"
+
+    if [[ "$SELF_UPDATE_KNOWN" -eq 0 ]]; then
+        echo -e "${BOLD}Script -- latest changes${RESET}"
+    elif [[ "$n" -eq 1 ]]; then
+        echo -e "${BOLD}Script -- 1 new change${RESET}"
+    else
+        echo -e "${BOLD}Script -- all $n new changes${RESET}"
+    fi
+    echo "────────────────────────────────────────"
+
+    for line in "${SELF_UPDATE_COMMITS[@]}"; do
+        echo "$line"
+    done
+    echo
+}
+
+self_update_run() {
+    # Interactive, first step of Setup > Update (or the CLI). Returns
+    # when there's nothing to do or it was skipped; on success it
+    # re-opens the script, which carries on with the update in the new
+    # version (see top_menu, setup_menu, update_server).
+    local i shown=15 rc=0
+
+    # Only with someone at the keyboard to answer.
+    [[ -t 0 ]] || return 1
+
+    if ! command -v git > /dev/null 2>&1; then
+        warning "git is not installed -- can't check for script updates."
+        return 1
+    fi
+
+    info "Checking for script updates..."
+
+    if ! self_update_fetch "$SELF_UPDATE_TIMEOUT" > /dev/null 2>&1; then
+        warning "Couldn't check for script updates (no connection to GitHub)."
+        return 1
+    fi
+
+    self_update_status || rc=$?
+
+    case "$rc" in
+        1)
+            success "The script is up to date."
+            return 0
+            ;;
+        2)
+            warning "Couldn't read the script's latest version."
+            return 1
+            ;;
+    esac
+
+    echo
+    info "A new version of the script is available:"
+    echo
+    for ((i = 0; i < ${#SELF_UPDATE_COMMITS[@]} && i < shown; i++)); do
+        echo "    ${SELF_UPDATE_COMMITS[i]}"
+    done
+    if [[ "${#SELF_UPDATE_COMMITS[@]}" -gt "$shown" ]]; then
+        echo "    ... and $(( ${#SELF_UPDATE_COMMITS[@]} - shown )) more"
+    fi
+    echo
+
+    if [[ "$SELF_UPDATE_KNOWN" -eq 0 ]]; then
+        warning "Your copy doesn't match any published version (edited by hand?) -- the latest changes are listed."
+        info "It will be kept as $(basename -- "$SCRIPT_PATH").bak."
+        echo
+    fi
+
+    if ! update_ask "the script now" self_update_list_all; then
+        info "Script update skipped."
+        return 1
+    fi
+
+    echo
+    self_update_apply || return 1
+
+    success "Script updated -- re-opening it..."
+    sleep 2
+
+    update_check_cleanup     # exec doesn't run the EXIT trap
+
+    # Through bash, so it works even without the executable bit.
+    exec env AM_SELF_UPDATED=1 "${BASH:-bash}" "$SCRIPT_PATH" "${SCRIPT_ARGS[@]}"
+}
+
+# ------------------------------------------------------------
+# Background check (main menu)
+# ------------------------------------------------------------
+
+update_check_collect() {
+    # $1 = fetch (go to GitHub first) or local (what's already
+    # fetched). Prints "script" when a new version is available.
+    local rc=0
+
+    if [[ "$1" == "fetch" ]]; then
+        self_update_fetch "$SELF_UPDATE_TIMEOUT" > /dev/null 2>&1 || return 0
+    fi
+
+    self_update_status > /dev/null 2>&1 || rc=$?
+    [[ "$rc" -eq 0 ]] && echo "script"
+    return 0
+}
+
+update_check_start() {
+    # Main or Setup menu, interactive only: start the background check.
+    [[ -t 0 && -t 1 ]] || return 0
+    command -v git > /dev/null 2>&1 || return 0
+
+    UPDATE_CHECK_DIR="$(mktemp -d 2> /dev/null)" || return 0
+    trap 'update_check_cleanup' EXIT
+
+    (
+        update_check_collect fetch > "$UPDATE_CHECK_DIR/result.tmp" 2> /dev/null
+        mv -f "$UPDATE_CHECK_DIR/result.tmp" "$UPDATE_CHECK_DIR/result" 2> /dev/null
+    ) < /dev/null > /dev/null 2>&1 &
+
+    UPDATE_CHECK_PID="$!"
+    UPDATE_CHECK_STATE="checking"
+}
+
+update_check_cleanup() {
+    # Leaving (or re-opening the script): drop the check's temp folder.
+    [[ -n "$UPDATE_CHECK_DIR" ]] && rm -rf "$UPDATE_CHECK_DIR"
+    UPDATE_CHECK_DIR=""
+}
+
+update_check_poll() {
+    # True (once) when the background check has just finished: its
+    # result is now in UPDATE_SUMMARY.
+    [[ "$UPDATE_CHECK_STATE" == "checking" ]] || return 1
+
+    if [[ -f "$UPDATE_CHECK_DIR/result" ]]; then
+        UPDATE_SUMMARY="$(cat "$UPDATE_CHECK_DIR/result" 2> /dev/null)"
+    elif kill -0 "$UPDATE_CHECK_PID" 2> /dev/null; then
+        return 1
+    else
+        UPDATE_SUMMARY=""      # ended without a result
+    fi
+
+    update_check_cleanup
+    UPDATE_CHECK_STATE="done"
+    return 0
+}
+
+update_check_wait() {
+    # Before the update itself (it uses git on the same repository):
+    # let the background check end.
+    [[ "$UPDATE_CHECK_STATE" == "checking" ]] || return 0
+    kill -0 "$UPDATE_CHECK_PID" 2> /dev/null || return 0
+
+    info "Waiting for the update check to finish..."
+    while kill -0 "$UPDATE_CHECK_PID" 2> /dev/null; do
+        sleep 0.2
+    done
+}
+
+menu_read() {
+    # Reads the menu choice into MENU_CHOICE. While the update check
+    # runs, waits in 1-second steps and returns 2 when it has just
+    # finished (redraw; anything typed is kept). 1 = input ended.
+    local rc
+
+    MENU_CHOICE=""
+
+    if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+        printf 'Select: '
+        while true; do
+            read -r -t 1 MENU_CHOICE
+            rc=$?
+            [[ "$rc" -eq 0 ]] && return 0
+            [[ "$rc" -gt 128 ]] || return 1
+            update_check_poll && return 2
+        done
+    fi
+
+    read -r -p "Select: " MENU_CHOICE || return 1
+}
+
+update_status_line() {
+    # The "Updates" line of the main and Setup menus. $1 = label
+    # padded to the menu's width, $2 = 1 to say "all up to date".
+    if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+        echo -e "$1${DIM}● checking...${RESET}"
+    elif [[ -n "$UPDATE_SUMMARY" ]]; then
+        echo -e "$1${YELLOW}● $UPDATE_SUMMARY${RESET}"
+    elif [[ "${2:-0}" -eq 1 ]]; then
+        echo -e "$1${GREEN}● all up to date${RESET}"
+    fi
+    return 0
+}
+
+update_check_refresh() {
+    # Back in the main menu after something that may have updated:
+    # work the line out again from what's already fetched (no
+    # network). A check still running brings its own result.
+    command -v git > /dev/null 2>&1 || return 0
+
+    if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+        kill -0 "$UPDATE_CHECK_PID" 2> /dev/null && return 0
+        update_check_cleanup
+    fi
+
+    UPDATE_CHECK_STATE="done"
+    UPDATE_SUMMARY="$(update_check_collect local)"
+}
+
+# ============================================================
+# Top-level menu and CLI entry point
+# ============================================================
+
+top_menu() {
+
+    local choice rc
+
+    # Re-opened after the script updated itself during Setup > Update:
+    # carry on there. Otherwise start the background update check.
+    if [[ -n "${AM_SELF_UPDATED:-}" ]]; then
+        setup_menu
+        update_check_refresh
+    else
+        update_check_start
+    fi
+
+    while true; do
+
+        update_check_poll
+
+        header "AI Manager"
+
+        print_status_lines
+
+        update_status_line "Updates     "
+
+        echo
+        echo "  1  Server"
+        echo "  2  Models"
+        echo "  3  Network"
+        echo
+        echo "  4  Setup"
+        echo
+        echo "  0  Exit"
+        echo
+
+        menu_read
+        rc=$?
+        [[ "$rc" -eq 1 ]] && exit 0
+        [[ "$rc" -eq 2 ]] && continue
+        choice="$MENU_CHOICE"
+
+        case "$choice" in
+            1) server_menu ;;
+            2) models_menu ;;
+            3) network_menu ;;
+            4)
+                setup_menu
+                update_check_refresh
+                ;;
+            0)
+                clear_screen
+                exit 0
+                ;;
+            *) invalid_selection ;;
+        esac
+
+    done
+}
+
+top_usage() {
+    echo "Usage: $(basename "$0") [server|models|network|setup] [args...]"
+    echo
+    echo "  (no argument)  interactive top-level menu"
+    echo
+    echo "  server  [args...]   start/stop/restart, status, logs"
+    echo "  models  [args...]   download, remove, test models; memory, CPU, GPU"
+    echo "  network [args...]   home network and Tailscale access, sign-ups"
+    echo "  setup   [args...]   install, update, uninstall"
+    echo
+    echo "Run '$(basename "$0") <section> --help' for that section's own commands."
+}
+
+if [[ "$EUID" -eq 0 ]]; then
+    error "Run this script as your normal user (it asks for sudo when needed)."
+    exit 1
+fi
+
+case "${1:-}" in
+    "")        top_menu ;;
+    server)    shift; server_dispatch "$@" ;;
+    models)    shift; models_dispatch "$@" ;;
+    network)   shift; network_dispatch "$@" ;;
+    setup)     shift; setup_dispatch "$@" ;;
+    -h|--help|help) top_usage ;;
+    *)
+        error "Unknown section: $1"
+        echo
+        top_usage
+        exit 1
+        ;;
+esac
