@@ -67,7 +67,7 @@ Run `./ai-manager.sh <section> --help` for each section's commands.
   (Vulkan / oneAPI; llama.cpp, LocalAI and KoboldCpp).
 
 ### 3. Network
-Access from other devices, like Jellyfin: `http://<home IP>:<port>` on
+Access from other devices: `http://<home IP>:<port>` on
 your home network and `http://<Tailscale IP>:<port>` through Tailscale.
 Home network access can be turned off to keep it Tailscale-only. HTTP by
 default or HTTPS (by name, lets the phone install it as an app). Also
