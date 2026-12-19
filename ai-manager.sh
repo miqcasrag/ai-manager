@@ -13,9 +13,11 @@ set -o pipefail
 #   Servers   Ollama      chat and code, easiest to manage models
 #             llama.cpp   chat and code, lightest
 #             LocalAI     all in one: chat, code and image generation
+#             KoboldCpp   chat, code and image generation; light
 #   Clients   LibreChat   full chat app with accounts (default)
 #             Open WebUI  lighter chat app with accounts
-#             Built-in    the server's own web page (llama.cpp, LocalAI)
+#             Built-in    the server's own web page (llama.cpp, LocalAI,
+#                         KoboldCpp)
 #
 # Organized into four sections:
 #   server    start/stop/restart, status, logs
@@ -68,6 +70,12 @@ LOCALAI_IMAGE_NVIDIA="docker.io/localai/localai:latest-gpu-nvidia-cuda-12"
 OLLAMA_IMAGE_AMD="docker.io/ollama/ollama:rocm"       # NVIDIA uses $OLLAMA_IMAGE
 LOCALAI_CONTAINER="ai-localai"
 
+# One image for every graphics card: CUDA for NVIDIA, Vulkan for AMD and
+# Intel, chosen by its launch options.
+KOBOLDCPP_PORT=5001
+KOBOLDCPP_IMAGE="docker.io/koboldai/koboldcpp:latest"
+KOBOLDCPP_CONTAINER="ai-koboldcpp"
+
 # --- Clients
 OWUI_IMAGE="ghcr.io/open-webui/open-webui:main"
 LC_IMAGE="registry.librechat.ai/librechat-ai/librechat-dev:latest"
@@ -85,7 +93,8 @@ LC_MEILI_PORT=7701
 # MoE models only compute with a small part of the model per word, so
 # they are fast on a CPU -- but the whole model must still fit in RAM.
 # Names: Ollama's library (ollama), Hugging Face "repo:quant" (llamacpp),
-# LocalAI's gallery (localai).
+# LocalAI's gallery (localai). KoboldCpp's text models are the llama.cpp
+# ones (added below), saved under the file names shown here.
 MODEL_USES=(
     "chat|General chat"
     "code|Coding"
@@ -159,7 +168,41 @@ MODEL_CATALOG=(
     "localai|vision|Z-Image-Turbo|6.5|creates pictures, photorealistic, few steps"
     "localai|vision|sd-1.5-ggml|1.6|creates pictures, light and quickest"
     "localai|vision|gemma-4-e4b-it-qat-q4_0|6.1|reads pictures, multilingual"
+    "koboldcpp|vision|dreamshaperXL_v2_q4_k.gguf|2.8|creates pictures, best quality (SDXL)"
+    "koboldcpp|vision|picx_real_q8_0.gguf|1.8|creates pictures, photorealistic"
+    "koboldcpp|vision|sdxs-512-tinySDdistilled_Q8_0.gguf|0.7|creates pictures, tiny and quickest"
 )
+
+# Where KoboldCpp downloads each catalogue file from: "name|source".
+# Text models: Hugging Face "repo:quant"; pictures: "repo/file".
+KOBOLDCPP_IMAGE_SOURCES=(
+    "dreamshaperXL_v2_q4_k.gguf|koboldcpp/imgmodel/dreamshaperXL_v2_q4_k.gguf"
+    "picx_real_q8_0.gguf|koboldcpp/imgmodel/picx_real_q8_0.gguf"
+    "sdxs-512-tinySDdistilled_Q8_0.gguf|koboldcpp/imgmodel/sdxs-512-tinySDdistilled_Q8_0.gguf"
+)
+
+kcpp_file_name() {
+    # $1 = Hugging Face "repo:quant" -> the file name KoboldCpp keeps it
+    # under, e.g. MaziyarPanahi/Qwen3-4B-GGUF:Q4_K_M -> Qwen3-4B-Q4_K_M.gguf
+    local repo="${1%%:*}" quant="${1##*:}" base
+    base="$(sed -E 's/[-_.]gguf$//I' <<< "${repo##*/}")"
+    [[ "${base,,}" == *"${quant,,}"* ]] || base="$base-$quant"
+    echo "$base.gguf"
+}
+
+kcpp_add_text_catalog() {
+    # KoboldCpp runs the same GGUF files as llama.cpp: their chat, code and
+    # fast models (pictures need other files there).
+    local entry srv use name size desc
+    for entry in "${MODEL_CATALOG[@]}"; do
+        IFS='|' read -r srv use name size desc <<< "$entry"
+        [[ "$srv" == "llamacpp" && "$use" != "vision" ]] || continue
+        MODEL_CATALOG+=("koboldcpp|$use|$(kcpp_file_name "$name")|$size|$desc")
+        KOBOLDCPP_TEXT_SOURCES+=("$(kcpp_file_name "$name")|$name")
+    done
+}
+KOBOLDCPP_TEXT_SOURCES=()
+kcpp_add_text_catalog
 
 # Searching for more models ("Search" in the model menu): Ollama's
 # library (ollama.com, read like a browser does: it has no search API;
@@ -167,7 +210,8 @@ MODEL_CATALOG=(
 # own gallery API.
 OLLAMA_SITE="https://ollama.com"
 OLLAMA_REGISTRY="https://registry.ollama.ai"
-HF_API="https://huggingface.co/api"
+HF_SITE="https://huggingface.co"
+HF_API="$HF_SITE/api"
 
 # Share of the machine's total RAM kept for the system and other services
 # (never less than 2 GB); the rest is what a model may use.
@@ -322,7 +366,7 @@ is_installed() {
 # ------------------------------------------------------------
 
 server_kind() {
-    # ollama (default) | llamacpp | localai
+    # ollama (default) | llamacpp | localai | koboldcpp
     get_setting SERVER ollama
 }
 
@@ -330,6 +374,7 @@ server_label() {
     case "${1:-$(server_kind)}" in
         llamacpp) echo "llama.cpp" ;;
         localai)  echo "LocalAI" ;;
+        koboldcpp) echo "KoboldCpp" ;;
         *)        echo "Ollama" ;;
     esac
 }
@@ -338,6 +383,7 @@ server_container() {
     case "$(server_kind)" in
         llamacpp) echo "$LLAMACPP_CONTAINER" ;;
         localai)  echo "$LOCALAI_CONTAINER" ;;
+        koboldcpp) echo "$KOBOLDCPP_CONTAINER" ;;
         *)        echo "$OLLAMA_CONTAINER" ;;
     esac
 }
@@ -347,6 +393,7 @@ server_service() {
     case "$(server_kind)" in
         llamacpp) echo "llamacpp" ;;
         localai)  echo "localai" ;;
+        koboldcpp) echo "koboldcpp" ;;
         *)        echo "ollama" ;;
     esac
 }
@@ -355,6 +402,7 @@ server_port() {
     case "$(server_kind)" in
         llamacpp) echo "$LLAMACPP_PORT" ;;
         localai)  echo "$LOCALAI_PORT" ;;
+        koboldcpp) echo "$KOBOLDCPP_PORT" ;;
         *)        echo "$OLLAMA_PORT" ;;
     esac
 }
@@ -365,11 +413,16 @@ server_url() {
 
 server_has_web() {
     # The server's own web page can be the client.
-    [[ "${1:-$(server_kind)}" == "llamacpp" || "${1:-$(server_kind)}" == "localai" ]]
+    [[ "${1:-$(server_kind)}" != "ollama" ]]
 }
 
 server_makes_images() {
-    [[ "$(server_kind)" == "localai" ]]
+    # LocalAI always; KoboldCpp once a picture model is installed.
+    case "$(server_kind)" in
+        localai)   return 0 ;;
+        koboldcpp) [[ -n "$(kcpp_image_model)" ]] ;;
+        *)         return 1 ;;
+    esac
 }
 
 gpu_vendor() {
@@ -404,9 +457,11 @@ gpu_available() {
 
 server_gpu_capable() {
     # Which servers can use which graphics here:
-    #   NVIDIA  all three (CUDA; needs the NVIDIA Container Toolkit)
-    #   AMD     all three (Ollama and LocalAI with ROCm, llama.cpp with Vulkan)
-    #   Intel   llama.cpp (Vulkan) and LocalAI (oneAPI); not Ollama's image
+    #   NVIDIA  all (CUDA; needs the NVIDIA Container Toolkit)
+    #   AMD     all (Ollama and LocalAI with ROCm, llama.cpp and KoboldCpp
+    #           with Vulkan)
+    #   Intel   llama.cpp and KoboldCpp (Vulkan), LocalAI (oneAPI); not
+    #           Ollama's image
     case "$(gpu_vendor)" in
         nvidia|amd) return 0 ;;
         intel)      [[ "$(server_kind)" != "ollama" ]] ;;
@@ -431,6 +486,7 @@ server_image() {
         localai:amd)            echo "$LOCALAI_IMAGE_AMD" ;;
         localai:intel)          echo "$LOCALAI_IMAGE_INTEL" ;;
         localai:*)              echo "$LOCALAI_IMAGE_CPU" ;;
+        koboldcpp:*)            echo "$KOBOLDCPP_IMAGE" ;;
         ollama:amd)             echo "$OLLAMA_IMAGE_AMD" ;;
         *)                      echo "$OLLAMA_IMAGE" ;;
     esac
@@ -882,13 +938,13 @@ ol() {
 }
 
 # ============================================================
-# Server layer: the same operations for Ollama, llama.cpp and LocalAI
+# Server layer: the same operations for every server
 # ============================================================
 
 server_api() {
 
     # $1 = method, $2 = path, $3 = JSON body (optional). Calls the server's
-    # HTTP API on 127.0.0.1 with its key (llama.cpp, LocalAI). Timeout in
+    # HTTP API on 127.0.0.1 with its key (all but Ollama). Timeout in
     # seconds: API_TIMEOUT (default 30).
     local method="$1" path="$2" body="${3:-}"
     local -a args=(-fsS -m "${API_TIMEOUT:-30}" -X "$method")
@@ -907,6 +963,7 @@ server_running() {
     case "$(server_kind)" in
         llamacpp) curl -fsS -m 5 "$(server_url)/health" >/dev/null 2>&1 ;;
         localai)  curl -fsS -m 5 "$(server_url)/readyz" >/dev/null 2>&1 ;;
+        koboldcpp) curl -fsS -m 5 "$(server_url)/api/extra/version" >/dev/null 2>&1 ;;
         *)        ollama_running ;;
     esac
 }
@@ -915,6 +972,7 @@ server_version() {
     case "$(server_kind)" in
         llamacpp) server_api GET /props | jq -r '.build_info // empty' 2>/dev/null | head -n1 ;;
         localai)  server_api GET /version | jq -r '.version // empty' 2>/dev/null | head -n1 ;;
+        koboldcpp) server_api GET /api/extra/version | jq -r '.version // empty' 2>/dev/null | head -n1 ;;
         *)        ollama_version ;;
     esac
 }
@@ -923,7 +981,7 @@ wait_for_server() {
 
     # LocalAI's first start installs its backends: give it longer.
     local i tries=60
-    [[ "$(server_kind)" == "localai" ]] && tries=300
+    [[ "$(server_kind)" == "localai" || "$(server_kind)" == "koboldcpp" ]] && tries=300
     for i in $(seq 1 "$tries"); do
         server_running && return 0
         sleep 1
@@ -950,6 +1008,9 @@ apply_server_settings() {
         { error "Could not restart $(server_label)."; return 1; }
     wait_for_server ||
         { error "$(server_label) is not answering on $(server_url)."; return 1; }
+    # KoboldCpp reads its options when it loads a model.
+    [[ "$(server_kind)" == "koboldcpp" ]] && kcpp_unload
+    return 0
 }
 
 update_server_image() {
@@ -970,6 +1031,11 @@ installed_models() {
         localai)
             server_api GET /v1/models | jq -r '.data[]?.id' 2>/dev/null
             ;;
+        koboldcpp)
+            # Its files (the server needn't be running); pictures last.
+            kcpp_text_models
+            kcpp_image_files
+            ;;
         *)
             ol list 2>/dev/null | awk 'NR > 1 { print $1 }'
             ;;
@@ -988,6 +1054,11 @@ server_loaded_models() {
                 jq -r '.data[]? | select(.status.value == "loaded") | .id' 2>/dev/null
             ;;
         localai) ;;
+        koboldcpp)
+            # The first entry is the loaded one ("inactive" when none).
+            server_api GET /v1/models |
+                jq -r '.data[0].id // empty | select(. != "inactive") | sub("^koboldcpp/"; "")' 2>/dev/null
+            ;;
         *)
             ol ps 2>/dev/null | awk 'NR > 1 { print $1 }'
             ;;
@@ -998,6 +1069,7 @@ server_pull_model() {
     case "$(server_kind)" in
         llamacpp) llamacpp_pull_model "$1" ;;
         localai)  localai_pull_model "$1" ;;
+        koboldcpp) kcpp_pull_model "$1" ;;
         *)        ollama_pull_model "$1" ;;
     esac
 }
@@ -1006,6 +1078,7 @@ server_rm_model() {
     case "$(server_kind)" in
         llamacpp) server_api DELETE "/models?model=$(urlencode "$1")" >/dev/null ;;
         localai)  server_api POST "/models/delete/$(urlencode "$1")" >/dev/null ;;
+        koboldcpp) kcpp_rm_model "$1" ;;
         *)        ol rm "$1" ;;
     esac
 }
@@ -1014,6 +1087,7 @@ server_search_model() {
     case "$(server_kind)" in
         llamacpp) search_hf_model ;;
         localai)  search_localai_gallery ;;
+        koboldcpp) search_kcpp_model ;;
         *)        search_library_model ;;
     esac
 }
@@ -1022,6 +1096,7 @@ server_search_label() {
     case "$(server_kind)" in
         llamacpp) echo "Search Hugging Face" ;;
         localai)  echo "Search LocalAI's gallery" ;;
+        koboldcpp) echo "Search Hugging Face" ;;
         *)        echo "Search ollama.com" ;;
     esac
 }
@@ -1103,8 +1178,177 @@ localai_pull_model() {
     done
 }
 
+# ------------------------------------------------------------
+# KoboldCpp: its GGUF files live in ./data/koboldcpp (text models in
+# models/, picture models in pictures/), downloaded by this script from
+# Hugging Face. Router mode loads the text model a request names, one at
+# a time; the picture model in use (if any) loads alongside it.
+# ------------------------------------------------------------
+
+kcpp_dir() {
+    echo "$DATA_DIR/koboldcpp"
+}
+
+kcpp_text_models() {
+    find "$(kcpp_dir)/models" -maxdepth 1 -type f -name '*.gguf' -printf '%f\n' 2>/dev/null | sort
+}
+
+kcpp_image_files() {
+    find "$(kcpp_dir)/pictures" -maxdepth 1 -type f -name '*.gguf' -printf '%f\n' 2>/dev/null | sort
+}
+
+kcpp_image_model() {
+    # The picture model in use (empty when none is installed).
+    local m
+    m="$(get_setting KCPP_IMAGE_MODEL)"
+    [[ -n "$m" && -f "$(kcpp_dir)/pictures/$m" ]] && echo "$m"
+    return 0
+}
+
+kcpp_source() {
+    # $1 = file name -> where it comes from ("repo:quant" or "repo/file").
+    local entry
+    for entry in "${KOBOLDCPP_TEXT_SOURCES[@]}" "${KOBOLDCPP_IMAGE_SOURCES[@]}"; do
+        [[ "${entry%%|*}" == "$1" ]] && { echo "${entry#*|}"; return 0; }
+    done
+    entry="$(grep -m1 -F "$1|" "$(kcpp_dir)/sources" 2>/dev/null)"
+    [[ -n "$entry" ]] && { echo "${entry#*|}"; return 0; }
+    return 1
+}
+
+kcpp_register_source() {
+    # $1 = file name, $2 = source (models found with Search).
+    kcpp_source "$1" >/dev/null && return 0
+    mkdir -p "$(kcpp_dir)"
+    echo "$1|$2" >> "$(kcpp_dir)/sources"
+}
+
+kcpp_write_config() {
+
+    # Base options for every model it loads (a .kcpps file is JSON with
+    # KoboldCpp's option names): context, graphics, picture model.
+    local dir gpu image
+    dir="$(kcpp_dir)"
+    mkdir -p "$dir/config" "$dir/models" "$dir/pictures"
+
+    gpu='{gpulayers: 0}'
+    if gpu_enabled; then
+        case "$(gpu_vendor)" in
+            nvidia) gpu='{gpulayers: -1, usecuda: []}' ;;
+            *)      gpu='{gpulayers: -1, usevulkan: []}' ;;
+        esac
+    fi
+
+    image="$(kcpp_image_model)"
+    [[ -n "$image" ]] && image="/pictures/$image"
+
+    jq -n --argjson ctx "$(context_length)" --arg sd "$image" \
+        "{contextsize: \$ctx, quiet: true, sdmodel: \$sd} + $gpu" > "$dir/config/base.kcpps"
+}
+
+kcpp_unload() {
+    # Frees the RAM: the next request loads its model with the new options.
+    server_running || return 0
+    server_api POST /api/admin/reload_config '{"filename":"unload_model"}' >/dev/null
+}
+
+kcpp_hf_file() {
+
+    # $1 = "repo:quant" -> the GGUF file of that quantization in the repo.
+    local repo="${1%%:*}" quant="${1##*:}" files
+    files="$(curl -fsSL -m 20 "$HF_API/models/$repo" 2>/dev/null |
+        jq -r '.siblings[]?.rfilename | select(test("\\.gguf$"; "i")) | select(test("mmproj"; "i") | not)' 2>/dev/null)"
+
+    [[ -n "$files" ]] || { error "Can't read $repo on huggingface.co." >&2; return 1; }
+
+    files="$(grep -iE "(^|[-_./])${quant}([-_.]|$)" <<< "$files" | sort | head -n1)"
+    [[ -n "$files" ]] || { error "No $quant file in $repo." >&2; return 1; }
+
+    if [[ "$files" =~ -0000[0-9]-of-0000[0-9] ]]; then
+        error "$repo:$quant is split in several files: KoboldCpp needs a single file." >&2
+        error "Pick a smaller quantization or another model." >&2
+        return 1
+    fi
+    echo "$files"
+}
+
+kcpp_download() {
+
+    # $1 = URL, $2 = destination. Resumes a cut download (.part).
+    mkdir -p "$(dirname "$2")"
+    curl -fL --retry 3 --progress-bar -C - -o "$2.part" "$1" || return 1
+    mv -f "$2.part" "$2"
+}
+
+kcpp_pull_model() {
+
+    local name="$1" src file typed=0
+
+    if ! src="$(kcpp_source "$name")"; then
+        # A "repo:quant" typed by hand (CLI): saved under its file name.
+        if [[ "$name" == */*:* ]]; then
+            src="$name"
+            name="$(kcpp_file_name "$src")"
+            typed=1
+        else
+            error "Unknown model $name: use Search, or give it as repo:quant."
+            return 1
+        fi
+    fi
+
+    if [[ "$src" == *:* ]]; then
+        file="$(kcpp_hf_file "$src")" || return 1
+        kcpp_download "$HF_SITE/${src%%:*}/resolve/main/$file" \
+            "$(kcpp_dir)/models/$name" || { error "The download of $name failed."; return 1; }
+        [[ "$typed" == "1" ]] && kcpp_register_source "$name" "$src"
+        return 0
+    fi
+
+    # A picture model: becomes the one in use.
+    kcpp_download "$HF_SITE/$(cut -d/ -f1-2 <<< "$src")/resolve/main/$(cut -d/ -f3- <<< "$src")" \
+        "$(kcpp_dir)/pictures/$name" || { error "The download of $name failed."; return 1; }
+    save_setting KCPP_IMAGE_MODEL "$name"
+    kcpp_write_config
+    kcpp_unload
+    info "Pictures with $name: it loads together with the chat model (more RAM)."
+}
+
+kcpp_rm_model() {
+
+    local dir
+    dir="$(kcpp_dir)"
+
+    if [[ -f "$dir/pictures/$1" ]]; then
+        rm -f "$dir/pictures/$1" || return 1
+        if [[ "$(get_setting KCPP_IMAGE_MODEL)" == "$1" ]]; then
+            save_setting KCPP_IMAGE_MODEL "$(kcpp_image_files | head -n1)"
+            kcpp_write_config
+            kcpp_unload
+        fi
+        return 0
+    fi
+
+    [[ -f "$dir/models/$1" ]] || return 1
+    server_loaded_models | grep -qiF "${1%.gguf}" && kcpp_unload
+    rm -f "$dir/models/$1"
+}
+
+search_kcpp_model() {
+    # Hugging Face, as for llama.cpp; prints the file name it's saved as.
+    local src name
+    src="$(search_hf_model)" || return 1
+    name="$(kcpp_file_name "$src")"
+    kcpp_register_source "$name" "$src"
+    echo "$name"
+}
+
 model_makes_images() {
-    # A LocalAI model that creates pictures (from the catalogue).
+    # A model that creates pictures (LocalAI's from the catalogue,
+    # KoboldCpp's by where it is kept).
+    if [[ "$(server_kind)" == "koboldcpp" ]]; then
+        kcpp_image_files | grep -qxF "$1"
+        return
+    fi
     printf '%s\n' "${MODEL_CATALOG[@]}" | grep -qE "^localai\|[a-z]+\|$(printf '%s' "$1" | sed 's/[.]/\\./g')\|[^|]*\|creates pictures"
 }
 
@@ -1125,7 +1369,17 @@ server_test_model() {
     start="$(date +%s)"
 
     if model_makes_images "$model"; then
-        body="$(jq -cn --arg m "$model" '{model: $m, prompt: "a red bicycle in a sunny street", size: "256x256"}')"
+        if [[ "$(server_kind)" == "koboldcpp" ]]; then
+            # The picture model loads with a chat model: wake one first.
+            if [[ -z "$(server_loaded_models)" ]]; then
+                info "Loading $(default_model) (pictures come with the chat model)..."
+                body="$(jq -cn --arg m "$(default_model)" '{model: $m, max_tokens: 1, messages: [{role: "user", content: "hi"}]}')"
+                API_TIMEOUT=900 server_api POST /v1/chat/completions "$body" >/dev/null
+            fi
+            body='{"prompt": "a red bicycle in a sunny street", "size": "256x256"}'
+        else
+            body="$(jq -cn --arg m "$model" '{model: $m, prompt: "a red bicycle in a sunny street", size: "256x256"}')"
+        fi
         if ! API_TIMEOUT=1800 server_api POST /v1/images/generations "$body" >/dev/null; then
             error "$model couldn't make the picture (see Server > Logs)."
             return 1
@@ -2373,10 +2627,44 @@ $(gpu_devices_yaml)
 EOF
 }
 
+koboldcpp_service_yaml() {
+
+    # Router mode (admin mode with no model at start): a request naming
+    # one of the files in /models loads it, one at a time, with the
+    # options in /config/base.kcpps; after "Keep in memory" without use
+    # it unloads. Only its own port is published (its router also opens
+    # an internal one), so it isn't on the host network. Runs as root:
+    # its folders are mounted read-only.
+    local ro=":ro"
+    selinux_active && ro=":ro,z"
+    kcpp_write_config
+
+    cat <<EOF
+  koboldcpp:
+    image: $KOBOLDCPP_IMAGE
+    container_name: $KOBOLDCPP_CONTAINER
+    ports:
+      - "$(server_bind_host):$KOBOLDCPP_PORT:$KOBOLDCPP_PORT"
+$(common_limits_yaml)
+$(gpu_devices_yaml)
+    environment:
+      - KCPP_PASSWORD=$(server_api_key)
+      - KCPP_ADMINPASSWORD=$(server_api_key)
+      - KCPP_ARGS=--port $KOBOLDCPP_PORT --nomodel --admin --routermode --admindir /models --baseconfig /config/base.kcpps --adminunloadtimeout $(keep_alive_seconds) --quiet
+    volumes:
+      - ./data/koboldcpp/models:/models$ro
+      - ./data/koboldcpp/pictures:/pictures$ro
+      - ./data/koboldcpp/config:/config$ro
+    restart: unless-stopped
+
+EOF
+}
+
 server_service_yaml() {
     case "$(server_kind)" in
         llamacpp) llamacpp_service_yaml ;;
         localai)  localai_service_yaml ;;
+        koboldcpp) koboldcpp_service_yaml ;;
         *)        ollama_service_yaml ;;
     esac
 }
@@ -2422,7 +2710,7 @@ write_openwebui_files() {
 
     mkdir -p "$DATA_DIR/open-webui"
 
-    # Ollama through its own API; llama.cpp and LocalAI through their
+    # Ollama through its own API; the others through their
     # OpenAI-compatible one (LocalAI also makes pictures for it).
     local backend
     if [[ "$(server_kind)" == "ollama" ]]; then
@@ -2559,6 +2847,16 @@ EOF
     local mongo_auth="--noauth"
     grep -q '^MONGO_PASSWORD=' "$APP_DIR/librechat.env" && mongo_auth="--auth"
 
+    # KoboldCpp also lists its own commands as models: give LibreChat
+    # just the installed ones (refreshed after a download or removal).
+    local models="[\"$model\"]" fetch=true
+    if [[ "$(server_kind)" == "koboldcpp" ]]; then
+        fetch=false
+        models="$(kcpp_text_models | jq -Rsc --arg d "$model" 'split("\n") | map(select(length > 0))
+            | (map(select(. == $d)) + map(select(. != $d)))')"
+        [[ "$models" == "[]" ]] && models="[\"$model\"]"
+    fi
+
     cat > "$APP_DIR/librechat.yaml" <<EOF
 # Generated by ai-manager.sh -- changes are overwritten.
 version: 1.3.19
@@ -2570,8 +2868,8 @@ endpoints:
       apiKey: "$(server_client_key)"
       baseURL: "$(server_openai_url)/"
       models:
-        default: ["$model"]
-        fetch: true
+        default: $models
+        fetch: $fetch
       titleConvo: true
       titleModel: "current_model"
       summarize: false
@@ -2724,7 +3022,7 @@ toggle_registration() {
                 info "LocalAI: the first account is the administrator; later sign-ups wait"
                 info "for its approval (Administration > Users, where it can also invite)."
             else
-                info "llama.cpp has no accounts: its page and API ask for the API key"
+                info "$(server_label) has no accounts: its page and API ask for the API key"
                 info "(Server > Status)."
             fi
             return 0
@@ -3027,6 +3325,15 @@ print_models() {
     fi
 }
 
+refresh_client_models() {
+    # KoboldCpp + LibreChat: LibreChat gets the list of models from this
+    # script, so it restarts with the new one (a few seconds).
+    [[ "$(server_kind)" == "koboldcpp" && "$(client_kind)" == "librechat" ]] || return 0
+    write_interface_files "$(default_model)"
+    compose restart librechat >/dev/null 2>&1
+    return 0
+}
+
 models_download() {
 
     # $1 = model (optional, from the CLI)
@@ -3045,7 +3352,9 @@ models_download() {
     info "Downloading $model..."
     if server_pull_model "$model"; then
         success "$model ready. It appears in $(ui_label) (reload the page)."
-        [[ -z "$(get_setting DEFAULT_MODEL)" ]] && save_setting DEFAULT_MODEL "$model"
+        [[ -z "$(get_setting DEFAULT_MODEL)" ]] && ! model_makes_images "$model" &&
+            save_setting DEFAULT_MODEL "$model"
+        refresh_client_models
     else
         error "Could not download $model."
     fi
@@ -3092,6 +3401,7 @@ models_remove() {
         success "$model removed."
         [[ "$(get_setting DEFAULT_MODEL)" == "$model" ]] &&
             save_setting DEFAULT_MODEL "$(installed_models | head -n1)"
+        refresh_client_models
     else
         error "Could not remove $model."
     fi
@@ -3276,6 +3586,16 @@ models_cpu_limit() {
     pause
 }
 
+gpu_api() {
+    # How this server talks to the graphics card.
+    case "$(gpu_vendor):$(server_kind)" in
+        nvidia:*)                         echo "CUDA" ;;
+        *:llamacpp|*:koboldcpp)           echo "Vulkan" ;;
+        amd:*)                            echo "ROCm" ;;
+        *)                                echo "oneAPI" ;;
+    esac
+}
+
 gpu_intro() {
     # What the GPU option does on this machine.
     case "$(gpu_vendor)" in
@@ -3284,12 +3604,12 @@ gpu_intro() {
             echo "than the CPU, as long as the model fits in the card's memory."
             ;;
         amd)
-            echo "$(server_label) can run the models on the AMD card ($( [[ "$(server_kind)" == "llamacpp" ]] && echo Vulkan || echo ROCm )):"
+            echo "$(server_label) can run the models on the AMD card ($(gpu_api)):"
             echo "faster than the CPU. Older or integrated AMD graphics may not be supported;"
             echo "if models fail to load, turn it off."
             ;;
         *)
-            echo "$(server_label) can use the Intel graphics ($( [[ "$(server_kind)" == "llamacpp" ]] && echo Vulkan || echo oneAPI )): mostly the"
+            echo "$(server_label) can use the Intel graphics ($(gpu_api)): mostly the"
             echo "wait before the answer starts gets shorter. Experimental on integrated"
             echo "graphics: if models fail to load or it isn't faster, turn it off."
             ;;
@@ -3543,6 +3863,7 @@ choose_server() {
     echo "  1  Ollama      chat and code; easiest to download and manage models (default)"
     echo "  2  llama.cpp   chat and code; lightest, uses almost any graphics card"
     echo "  3  LocalAI     all in one: chat, code and creating pictures; heavier"
+    echo "  4  KoboldCpp   chat, code and creating pictures; light, a single program"
     echo
     read -r -p "Select [1]: " choice || return 1
 
@@ -3550,6 +3871,7 @@ choose_server() {
         1) save_setting SERVER ollama ;;
         2) save_setting SERVER llamacpp ;;
         3) save_setting SERVER localai ;;
+        4) save_setting SERVER koboldcpp ;;
         *) error "Invalid selection."; return 1 ;;
     esac
 }
@@ -3566,6 +3888,8 @@ choose_client() {
         n=3
         if [[ "$(server_kind)" == "localai" ]]; then
             echo "  3  LocalAI's own web page   chat, pictures and model gallery, with accounts"
+        elif [[ "$(server_kind)" == "koboldcpp" ]]; then
+            echo "  3  KoboldCpp's own web page   chat, stories and pictures, protected by an API key"
         else
             echo "  3  llama.cpp's own web page   simple chat, protected by an API key"
         fi

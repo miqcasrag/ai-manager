@@ -9,12 +9,13 @@ in), reachable from your home network and through **Tailscale**.
 | **Ollama** | Chat and code; easiest to download and manage models |
 | **llama.cpp** | Chat and code; lightest, uses almost any graphics card |
 | **LocalAI** | All in one: chat, code and creating pictures |
+| **KoboldCpp** | Chat, code and creating pictures; light, a single program |
 
 | Clients | |
 |---|---|
 | **LibreChat** | Full chat app with accounts (default) |
 | **Open WebUI** | Lighter chat app with accounts |
-| **Built-in** | The server's own web page (llama.cpp, LocalAI) |
+| **Built-in** | The server's own web page (llama.cpp, LocalAI, KoboldCpp) |
 
 ## Requirements
 
@@ -52,9 +53,10 @@ Run `./ai-manager.sh <section> --help` for each section's commands.
 - Download models by use (general chat, coding, fast answers, images):
   the list marks which fit in this machine's RAM and recommends the best
   one that does. Or search for more: ollama.com (Ollama), Hugging Face
-  (llama.cpp) or LocalAI's gallery.
-- Remove models and test their speed (LocalAI picture models make a
-  test picture).
+  (llama.cpp, KoboldCpp) or LocalAI's gallery.
+- Remove models and test their speed (picture models make a test
+  picture). With KoboldCpp, the picture model loads together with the
+  chat model.
 - How long a model stays in RAM after the last message, and the context
   size.
 - CPU priority (Low by default): the server gives way to other services
@@ -62,7 +64,7 @@ Run `./ai-manager.sh <section> --help` for each section's commands.
   Optional hard CPU limit.
 - Graphics card on/off, detected automatically: NVIDIA (CUDA, installs
   the NVIDIA Container Toolkit if needed), AMD (ROCm / Vulkan) or Intel
-  (Vulkan / oneAPI; llama.cpp and LocalAI).
+  (Vulkan / oneAPI; llama.cpp, LocalAI and KoboldCpp).
 
 ### 3. Network
 Access from other devices, like Jellyfin: `http://<home IP>:<port>` on
@@ -87,8 +89,8 @@ opens or closes LibreChat sign-ups: close them once your account exists.
   (e.g. the Ollama used by
   [AzerothCore Manager](https://github.com/miqcasrag/azerothcore-manager)).
 - Nothing is exposed to the internet. The server only listens on
-  `127.0.0.1` unless its own page is the client; llama.cpp and LocalAI
-  are protected by an API key, LocalAI's page also by accounts, and
+  `127.0.0.1` unless its own page is the client; llama.cpp, LocalAI and
+  KoboldCpp are protected by an API key, LocalAI's page also by accounts, and
   LibreChat's database by its own password.
 - The first account created in the client is the administrator.
 
