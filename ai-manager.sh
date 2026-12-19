@@ -11,7 +11,7 @@ set -o pipefail
 # install:
 #
 #   Servers   Ollama      chat and code, easiest to manage models
-#             llama.cpp   chat and code, lightest, Intel GPU (Vulkan)
+#             llama.cpp   chat and code, lightest
 #             LocalAI     all in one: chat, code and image generation
 #   Clients   LibreChat   full chat app with accounts (default)
 #             Open WebUI  lighter chat app with accounts
@@ -55,12 +55,17 @@ OLLAMA_CONTAINER="ai-ollama"
 
 LLAMACPP_PORT=8081
 LLAMACPP_IMAGE_CPU="ghcr.io/ggml-org/llama.cpp:server"
-LLAMACPP_IMAGE_GPU="ghcr.io/ggml-org/llama.cpp:server-vulkan"
+LLAMACPP_IMAGE_VULKAN="ghcr.io/ggml-org/llama.cpp:server-vulkan"   # Intel, AMD
+LLAMACPP_IMAGE_CUDA="ghcr.io/ggml-org/llama.cpp:server-cuda"       # NVIDIA
 LLAMACPP_CONTAINER="ai-llamacpp"
 
 LOCALAI_PORT=8080
 LOCALAI_IMAGE_CPU="docker.io/localai/localai:latest"
-LOCALAI_IMAGE_GPU="docker.io/localai/localai:latest-gpu-intel"
+LOCALAI_IMAGE_INTEL="docker.io/localai/localai:latest-gpu-intel"
+LOCALAI_IMAGE_AMD="docker.io/localai/localai:latest-gpu-hipblas"
+LOCALAI_IMAGE_NVIDIA="docker.io/localai/localai:latest-gpu-nvidia-cuda-12"
+
+OLLAMA_IMAGE_AMD="docker.io/ollama/ollama:rocm"       # NVIDIA uses $OLLAMA_IMAGE
 LOCALAI_CONTAINER="ai-localai"
 
 # --- Clients
@@ -367,18 +372,126 @@ server_makes_images() {
     [[ "$(server_kind)" == "localai" ]]
 }
 
+gpu_vendor() {
+
+    # nvidia | amd | intel | "" -- the graphics card the server can use.
+    # With several (e.g. integrated Intel + NVIDIA), the dedicated one wins.
+    local f v found=""
+    for f in /sys/class/drm/card*/device/vendor; do
+        [[ -r "$f" ]] || continue
+        v="$(cat "$f" 2>/dev/null)"
+        case "$v" in
+            0x10de) echo nvidia; return 0 ;;
+            0x1002) found="amd" ;;
+            0x8086) [[ -z "$found" ]] && found="intel" ;;
+        esac
+    done
+    echo "$found"
+}
+
+gpu_label() {
+    case "$(gpu_vendor)" in
+        nvidia) echo "NVIDIA" ;;
+        amd)    echo "AMD" ;;
+        intel)  echo "Intel" ;;
+        *)      echo "GPU" ;;
+    esac
+}
+
+gpu_available() {
+    [[ -n "$(gpu_vendor)" ]]
+}
+
 server_gpu_capable() {
-    # Intel GPU acceleration: llama.cpp (Vulkan) and LocalAI (oneAPI).
-    [[ "$(server_kind)" == "llamacpp" || "$(server_kind)" == "localai" ]]
+    # Which servers can use which graphics here:
+    #   NVIDIA  all three (CUDA; needs the NVIDIA Container Toolkit)
+    #   AMD     all three (Ollama and LocalAI with ROCm, llama.cpp with Vulkan)
+    #   Intel   llama.cpp (Vulkan) and LocalAI (oneAPI); not Ollama's image
+    case "$(gpu_vendor)" in
+        nvidia|amd) return 0 ;;
+        intel)      [[ "$(server_kind)" != "ollama" ]] ;;
+        *)          return 1 ;;
+    esac
 }
 
 gpu_enabled() {
     server_gpu_capable && [[ "$(get_setting GPU 0)" == "1" ]]
 }
 
-gpu_available() {
-    # The machine has a GPU render device to give to a container.
-    compgen -G "/dev/dri/renderD*" >/dev/null
+server_image() {
+    # The server's image for this machine's graphics (or the CPU one).
+    local vendor=""
+    gpu_enabled && vendor="$(gpu_vendor)"
+
+    case "$(server_kind):$vendor" in
+        llamacpp:nvidia)        echo "$LLAMACPP_IMAGE_CUDA" ;;
+        llamacpp:amd|llamacpp:intel) echo "$LLAMACPP_IMAGE_VULKAN" ;;
+        llamacpp:*)             echo "$LLAMACPP_IMAGE_CPU" ;;
+        localai:nvidia)         echo "$LOCALAI_IMAGE_NVIDIA" ;;
+        localai:amd)            echo "$LOCALAI_IMAGE_AMD" ;;
+        localai:intel)          echo "$LOCALAI_IMAGE_INTEL" ;;
+        localai:*)              echo "$LOCALAI_IMAGE_CPU" ;;
+        ollama:amd)             echo "$OLLAMA_IMAGE_AMD" ;;
+        *)                      echo "$OLLAMA_IMAGE" ;;
+    esac
+}
+
+nvidia_toolkit_ready() {
+    # Docker can hand NVIDIA cards to containers.
+    docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia
+}
+
+install_nvidia_toolkit() {
+
+    # NVIDIA Container Toolkit from NVIDIA's own repository, then Docker
+    # configured to use it. The NVIDIA driver itself must be installed.
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        error "The NVIDIA driver isn't installed (no nvidia-smi): install it first,"
+        error "from your distribution, then turn the GPU on again."
+        return 1
+    fi
+
+    info "Docker needs the NVIDIA Container Toolkit to use the card."
+    confirm_yes "Install it from NVIDIA's repository?" || return 1
+    ensure_sudo_cached "Installing the NVIDIA Container Toolkit" || return 1
+
+    local base="https://nvidia.github.io/libnvidia-container"
+
+    case "$(distro_family)" in
+        debian)
+            curl -fsSL "$base/gpgkey" |
+                sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg || return 1
+            curl -fsSL "$base/stable/deb/nvidia-container-toolkit.list" |
+                sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' |
+                sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null || return 1
+            PKG_INDEX_UPDATED=0
+            pkg_install nvidia-container-toolkit || return 1
+            ;;
+        fedora)
+            curl -fsSL "$base/stable/rpm/nvidia-container-toolkit.repo" |
+                sudo tee /etc/yum.repos.d/nvidia-container-toolkit.repo >/dev/null || return 1
+            pkg_install nvidia-container-toolkit || return 1
+            ;;
+        arch)
+            pkg_install nvidia-container-toolkit || return 1
+            ;;
+        *)
+            error "Unsupported distribution: install the NVIDIA Container Toolkit manually."
+            return 1
+            ;;
+    esac
+
+    sudo nvidia-ctk runtime configure --runtime=docker >/dev/null &&
+        sudo systemctl restart docker || { error "Couldn't configure Docker for NVIDIA."; return 1; }
+
+    success "NVIDIA Container Toolkit installed."
+}
+
+ensure_gpu_ready() {
+    # Before turning the GPU on: what the host needs for this vendor.
+    [[ "$(gpu_vendor)" == "nvidia" ]] || return 0
+    nvidia_toolkit_ready && return 0
+    install_nvidia_toolkit
 }
 
 server_api_key() {
@@ -1069,7 +1182,7 @@ keep_alive_seconds() {
 
 render_gids() {
     # Groups that own the GPU devices (for containers that don't run as root).
-    stat -c '%g' /dev/dri/renderD* /dev/dri/card* 2>/dev/null | sort -u
+    stat -c '%g' /dev/dri/renderD* /dev/dri/card* /dev/kfd 2>/dev/null | sort -u
 }
 
 # ------------------------------------------------------------
@@ -2100,11 +2213,12 @@ ollama_service_yaml() {
 
     cat <<EOF
   ollama:
-    image: $OLLAMA_IMAGE
+    image: $(server_image)
     container_name: $OLLAMA_CONTAINER
     network_mode: host
     user: "$uid:$gid"
     cpu_shares: $(cpu_shares)$cap
+$(gpu_devices_yaml groups)
     environment:
       - OLLAMA_HOST=127.0.0.1:$OLLAMA_PORT
       - OLLAMA_KEEP_ALIVE=$(current_keep_alive)
@@ -2139,10 +2253,28 @@ common_limits_yaml() {
 }
 
 gpu_devices_yaml() {
+
     # $1 = "groups" to also add the device groups (non-root containers).
-    gpu_enabled && gpu_available || return 0
+    gpu_enabled || return 0
+
+    if [[ "$(gpu_vendor)" == "nvidia" ]]; then
+        # Through the NVIDIA Container Toolkit.
+        cat <<EOF
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+EOF
+        return 0
+    fi
+
     echo "    devices:"
     echo "      - /dev/dri:/dev/dri"
+    [[ "$(gpu_vendor)" == "amd" && -e /dev/kfd ]] && echo "      - /dev/kfd:/dev/kfd"
+
     if [[ "${1:-}" == "groups" ]]; then
         local gid
         echo "    group_add:"
@@ -2162,8 +2294,7 @@ llamacpp_service_yaml() {
     uid="$(id -u)"
     gid="$(id -g)"
     z="$(volume_label)"
-    image="$LLAMACPP_IMAGE_CPU"
-    gpu_enabled && image="$LLAMACPP_IMAGE_GPU"
+    image="$(server_image)"
 
     mkdir -p "$DATA_DIR/llamacpp"
 
@@ -2207,8 +2338,7 @@ localai_service_yaml() {
     uid="$(id -u)"
     gid="$(id -g)"
     z="$(volume_label)"
-    image="$LOCALAI_IMAGE_CPU"
-    gpu_enabled && image="$LOCALAI_IMAGE_GPU"
+    image="$(server_image)"
 
     # Its own web page as the client: accounts (the first one is the
     # administrator; later sign-ups wait for approval).
@@ -2761,7 +2891,7 @@ status_server() {
     echo "  Context:      $(context_length) tokens"
     echo "  CPU priority: $(cpu_priority_label)"
     echo "  CPU limit:    $(cpu_limit_label)"
-    server_gpu_capable && echo "  Intel GPU:    $(gpu_enabled && echo on || echo off)"
+    server_gpu_capable && echo "  GPU ($(gpu_label)): $(gpu_enabled && echo on || echo off)"
 
     if [[ "$(server_kind)" != "ollama" ]]; then
         echo
@@ -3146,23 +3276,41 @@ models_cpu_limit() {
     pause
 }
 
+gpu_intro() {
+    # What the GPU option does on this machine.
+    case "$(gpu_vendor)" in
+        nvidia)
+            echo "$(server_label) can run the models on the NVIDIA card (CUDA): much faster"
+            echo "than the CPU, as long as the model fits in the card's memory."
+            ;;
+        amd)
+            echo "$(server_label) can run the models on the AMD card ($( [[ "$(server_kind)" == "llamacpp" ]] && echo Vulkan || echo ROCm )):"
+            echo "faster than the CPU. Older or integrated AMD graphics may not be supported;"
+            echo "if models fail to load, turn it off."
+            ;;
+        *)
+            echo "$(server_label) can use the Intel graphics ($( [[ "$(server_kind)" == "llamacpp" ]] && echo Vulkan || echo oneAPI )): mostly the"
+            echo "wait before the answer starts gets shorter. Experimental on integrated"
+            echo "graphics: if models fail to load or it isn't faster, turn it off."
+            ;;
+    esac
+    echo
+}
+
 models_gpu() {
 
-    header "Intel GPU"
+    header "GPU ($(gpu_label))"
 
     is_installed || { error "Not installed yet. Run Setup > Install."; pause; return 1; }
     check_docker || { pause; return 1; }
 
-    if ! gpu_available; then
-        error "No GPU device found (/dev/dri/renderD*)."
+    if ! server_gpu_capable; then
+        error "$(server_label) can't use this machine's graphics ($(gpu_label))."
         pause
         return 1
     fi
 
-    echo "$(server_label) can use the Intel graphics (Vulkan / oneAPI) to answer faster,"
-    echo "mostly the wait before the answer starts. Experimental on integrated"
-    echo "graphics: if models fail to load or it isn't faster, turn it off."
-    echo
+    gpu_intro
     echo "Current: $(gpu_enabled && echo on || echo off)"
     echo
 
@@ -3171,13 +3319,14 @@ models_gpu() {
         save_setting GPU 0
     else
         confirm "Turn it on?" || return 0
+        ensure_gpu_ready || { pause; return 1; }
         save_setting GPU 1
     fi
 
     info "Switching the $(server_label) image (it may download)..."
     write_interface_files "$(default_model)"
     if compose pull "$(server_service)" >/dev/null 2>&1 && apply_server_settings; then
-        success "Intel GPU $(gpu_enabled && echo on || echo off). Try Models > Test to compare."
+        success "GPU $(gpu_enabled && echo on || echo off). Try Models > Test to compare."
     fi
     pause
 }
@@ -3205,7 +3354,7 @@ models_menu() {
         echo "  5  Context size"
         echo "  6  CPU priority"
         echo "  7  CPU limit"
-        server_gpu_capable && echo "  8  Intel GPU (on/off)"
+        server_gpu_capable && echo "  8  GPU: $(gpu_label) (on/off)"
         echo
         echo "  0  Back"
         echo
@@ -3240,7 +3389,7 @@ models_usage() {
     echo "  context        how much of the chat the model keeps in mind"
     echo "  priority       CPU priority against other services"
     echo "  cpu            optional cap on CPU threads"
-    echo "  gpu            Intel GPU on/off (llama.cpp, LocalAI)"
+    echo "  gpu            use the graphics card on/off (NVIDIA, AMD, Intel)"
 }
 
 models_dispatch() {
@@ -3392,7 +3541,7 @@ choose_server() {
     echo "Which server? (it runs the models)"
     echo
     echo "  1  Ollama      chat and code; easiest to download and manage models (default)"
-    echo "  2  llama.cpp   chat and code; lightest, can use the Intel graphics"
+    echo "  2  llama.cpp   chat and code; lightest, uses almost any graphics card"
     echo "  3  LocalAI     all in one: chat, code and creating pictures; heavier"
     echo
     read -r -p "Select [1]: " choice || return 1
@@ -3442,13 +3591,13 @@ choose_client() {
 
 choose_gpu() {
 
-    server_gpu_capable && gpu_available || return 0
+    server_gpu_capable || return 0
 
-    echo "This machine has a graphics chip $(server_label) can use (Intel, experimental)."
-    echo "It can make answers start sooner; if something fails, turn it off later"
-    echo "in Models > Intel GPU."
+    echo "This machine has a graphics card $(server_label) can use: $(gpu_label)."
+    gpu_intro
+    echo "You can change it later in Models > GPU."
     echo
-    if confirm "Use the Intel GPU?"; then
+    if confirm "Use the $(gpu_label) graphics?" && ensure_gpu_ready; then
         save_setting GPU 1
     else
         save_setting GPU 0
@@ -3543,7 +3692,7 @@ install_server() {
     fi
 
     ensure_server_running || { pause; return 1; }
-    success "$(server_label) running (CPU priority: $(cpu_priority_label)$(gpu_enabled && echo ", Intel GPU on"))."
+    success "$(server_label) running (CPU priority: $(cpu_priority_label)$(gpu_enabled && echo ", $(gpu_label) GPU on"))."
 
     # 5. Model
     if [[ -n "$model" ]]; then

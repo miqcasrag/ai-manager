@@ -7,7 +7,7 @@ in), reachable from your home network and through **Tailscale**.
 | Servers | |
 |---|---|
 | **Ollama** | Chat and code; easiest to download and manage models |
-| **llama.cpp** | Chat and code; lightest, can use Intel graphics (Vulkan) |
+| **llama.cpp** | Chat and code; lightest, uses almost any graphics card |
 | **LocalAI** | All in one: chat, code and creating pictures |
 
 | Clients | |
@@ -59,7 +59,10 @@ Run `./ai-manager.sh <section> --help` for each section's commands.
   size.
 - CPU priority (Low by default): the server gives way to other services
   while they need the CPU, and uses the whole CPU when they don't.
-  Optional hard CPU limit. Intel GPU on/off for llama.cpp and LocalAI.
+  Optional hard CPU limit.
+- Graphics card on/off, detected automatically: NVIDIA (CUDA, installs
+  the NVIDIA Container Toolkit if needed), AMD (ROCm / Vulkan) or Intel
+  (Vulkan / oneAPI; llama.cpp and LocalAI).
 
 ### 3. Network
 Access from other devices, like Jellyfin: `http://<home IP>:<port>` on
