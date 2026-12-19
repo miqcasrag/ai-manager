@@ -3395,8 +3395,18 @@ models_download() {
     info "Downloading $model..."
     if server_pull_model "$model"; then
         success "$model ready. It appears in $(ui_label) (reload the page)."
-        [[ -z "$(get_setting DEFAULT_MODEL)" ]] && ! model_makes_images "$model" &&
-            save_setting DEFAULT_MODEL "$model"
+        # The default chat model: this one if there's none yet, or the
+        # saved one isn't installed (e.g. its download failed).
+        if ! model_makes_images "$model"; then
+            local current
+            current="$(get_setting DEFAULT_MODEL)"
+            if [[ -z "$current" ]] || ! installed_models | grep -qxF "$current"; then
+                save_setting DEFAULT_MODEL "$model"
+                write_interface_files "$model"
+                [[ "$(client_kind)" == "librechat" && "$(server_kind)" != "koboldcpp" ]] &&
+                    compose restart librechat >/dev/null 2>&1
+            fi
+        fi
         refresh_client_models
     else
         error "Could not download $model."
@@ -4072,6 +4082,8 @@ install_server() {
             success "$model ready."
         else
             warning "Model not downloaded: add one later from Models > Download."
+            # The first one downloaded later becomes the default.
+            save_setting DEFAULT_MODEL ""
         fi
     fi
 
