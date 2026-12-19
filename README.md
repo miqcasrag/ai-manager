@@ -60,7 +60,8 @@ Run `./ai-manager.sh <section> --help` for each section's commands.
 - How long a model stays in RAM after the last message, and the context
   size.
 - CPU priority (Low by default): the server gives way to other services
-  while they need the CPU, and uses the whole CPU when they don't.
+  while they need the CPU, and uses the whole CPU when they don't. The
+  chat page and its databases always run with Low priority.
   Optional hard CPU limit.
 - Graphics card on/off, detected automatically: NVIDIA (CUDA, installs
   the NVIDIA Container Toolkit if needed), AMD (ROCm / Vulkan) or Intel

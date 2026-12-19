@@ -86,6 +86,10 @@ LC_PORT_DEFAULT=3080
 LC_MONGO_PORT=27018
 LC_MEILI_PORT=7701
 
+# The chat page and its databases: always Low (they use little CPU,
+# and other services come first).
+CLIENT_CPU_SHARES=512
+
 # Model catalogue, chosen by use: "server|use|name|download GB|description".
 # Within each use, from the most complete to the lightest; the menu marks
 # which fit in this machine's RAM and recommends the first that fits.
@@ -2781,6 +2785,7 @@ $(server_service_yaml)
     image: $OWUI_IMAGE
     container_name: ai-open-webui
     network_mode: host
+    cpu_shares: $CLIENT_CPU_SHARES
     depends_on:
       - $(server_service)
     env_file: ./open-webui.env
@@ -2915,6 +2920,7 @@ $(server_service_yaml)
     image: $LC_IMAGE
     container_name: ai-librechat
     network_mode: host
+    cpu_shares: $CLIENT_CPU_SHARES
     user: "$uid:$gid"
     depends_on:
       - $(server_service)
@@ -2936,6 +2942,7 @@ $(server_service_yaml)
     image: $MONGO_IMAGE
     container_name: ai-librechat-mongo
     network_mode: host
+    cpu_shares: $CLIENT_CPU_SHARES
     user: "$uid:$gid"
     command: mongod $mongo_auth --bind_ip 127.0.0.1 --port $LC_MONGO_PORT
     volumes:
@@ -2946,6 +2953,7 @@ $(server_service_yaml)
     image: $MEILI_IMAGE
     container_name: ai-librechat-meili
     network_mode: host
+    cpu_shares: $CLIENT_CPU_SHARES
     user: "$uid:$gid"
     environment:
       - MEILI_HTTP_ADDR=127.0.0.1:$LC_MEILI_PORT
