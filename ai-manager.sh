@@ -26,8 +26,7 @@ set -o pipefail
 #   setup     install, update and uninstall
 #
 # Everything runs in containers named ai-* with its data in ai/ next to
-# the script, independent of any other AI service on this machine
-# (e.g. azerothcore-manager's Ollama).
+# the script, independent of any other AI service on this machine.
 #
 # Usage:
 #   ./ai-manager.sh                     interactive top-level menu
@@ -2088,7 +2087,7 @@ serve_proto() {
 
 default_serve_port() {
     # $1 = http | https. HTTP forwards the interface's own port as it is
-    # (like Jellyfin's 8096): http://<tailscale IP or name>:3080.
+    # (e.g. http://<tailscale IP or name>:3080).
     [[ "$1" == "https" ]] && echo 443 || ui_port
 }
 
@@ -2122,7 +2121,7 @@ remote_ip_url() {
 }
 
 lan_enabled() {
-    # Home network access (like Jellyfin): the interface listens on every
+    # Home network access: the interface listens on every
     # address of this machine, so it's reachable from the LAN and from
     # Tailscale by IP. Off: it only listens on 127.0.0.1 and Tailscale
     # forwards the port (tailnet only). MongoDB, Meilisearch and Ollama
@@ -2251,14 +2250,14 @@ enable_remote() {
         success "Available on your tailnet: $(remote_show_url)"
         lan_url >/dev/null && success "and on your home network: $(lan_url)"
         info "The browser shows \"Not secure\": it means no certificate. Through Tailscale"
-        info "the connection is encrypted; on the home network it isn't, like Jellyfin."
+        info "the connection is encrypted; on the home network it isn't."
         return 0
     fi
 
     if [[ "$proto" == "http" ]]; then
 
         # HTTP: Tailscale forwards the port as it is (TCP), so it answers
-        # by IP and by name -- like Jellyfin's 8096 -- but only on the
+        # by IP and by name, but only on the
         # tailnet: the interface itself stays on 127.0.0.1, closed to the LAN.
         target="127.0.0.1:$port"
         current="$(ts_serve_tcp "$port")"
@@ -2400,14 +2399,14 @@ toggle_lan() {
 
     if lan_enabled; then
         echo "Home network: on -- the chat is reachable from your home network and"
-        echo "from Tailscale, like Jellyfin."
+        echo "from Tailscale."
         echo
         confirm "Turn it off (only through Tailscale)?" || return 0
         save_setting LAN 0
     else
         echo "Home network: off -- the chat is only reachable through Tailscale."
         echo
-        echo "On: also from any device on your home network, like Jellyfin"
+        echo "On: also from any device on your home network"
         echo "(http://$(lan_ip):$(ui_port)). It still needs a login; close sign-ups once"
         echo "your account exists. On the home network the connection isn't encrypted."
         echo
@@ -3855,7 +3854,7 @@ network_usage() {
     echo "  (no argument)  interactive menu"
     echo "  enable         publish the interface on your tailnet (HTTP by default)"
     echo "  disable        stop publishing it"
-    echo "  home           home network access on/off (like Jellyfin)"
+    echo "  home           home network access on/off"
     echo "  protocol       switch between HTTP and HTTPS"
     echo "  signups        open or close new LibreChat accounts"
     echo "  status         Tailscale and the access URLs"
@@ -4181,7 +4180,7 @@ uninstall_server() {
     echo "  - all models, chats, accounts and settings ($APP_DIR)"
     echo "  - the Tailscale remote access entry"
     echo
-    echo "Any other AI service on this machine (e.g. AzerothCore's Ollama) is not touched."
+    echo "Any other AI service on this machine is not touched."
     echo
 
     read -r -p "Type DELETE to confirm: " answer
