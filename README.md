@@ -85,9 +85,7 @@ opens or closes LibreChat sign-ups: close them once your account exists.
 ## Notes
 
 - Everything runs in containers named `ai-*` with its data in `ai/` next
-  to the script, independent of any other AI service on the machine
-  (e.g. the Ollama used by
-  [AzerothCore Manager](https://github.com/miqcasrag/azerothcore-manager)).
+  to the script, independent of any other AI service on the machine.
 - Nothing is exposed to the internet. The server only listens on
   `127.0.0.1` unless its own page is the client; llama.cpp, LocalAI and
   KoboldCpp are protected by an API key, LocalAI's page also by accounts, and
