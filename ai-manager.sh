@@ -605,7 +605,7 @@ os_release_value() {
     (
         # shellcheck disable=SC1090
         . "$OS_RELEASE_FILE" 2>/dev/null
-        eval "echo \"\${$1:-}\""
+        printf '%s\n' "${!1:-}"
     )
 }
 
@@ -949,10 +949,16 @@ server_api() {
     local method="$1" path="$2" body="${3:-}"
     local -a args=(-fsS -m "${API_TIMEOUT:-30}" -X "$method")
 
-    [[ "$(server_kind)" != "ollama" ]] && args+=(-H "Authorization: Bearer $(server_api_key)")
     [[ -n "$body" ]] && args+=(-H "Content-Type: application/json" -d "$body")
 
-    curl "${args[@]}" "$(server_url)$path" 2>/dev/null
+    # The key goes through a pipe, not the command line (which every
+    # user on the machine can see in the process list).
+    if [[ "$(server_kind)" == "ollama" ]]; then
+        curl "${args[@]}" "$(server_url)$path" 2>/dev/null
+    else
+        curl "${args[@]}" -H @- "$(server_url)$path" 2>/dev/null \
+            <<< "Authorization: Bearer $(server_api_key)"
+    fi
 }
 
 urlencode() {
@@ -1211,7 +1217,7 @@ kcpp_source() {
     for entry in "${KOBOLDCPP_TEXT_SOURCES[@]}" "${KOBOLDCPP_IMAGE_SOURCES[@]}"; do
         [[ "${entry%%|*}" == "$1" ]] && { echo "${entry#*|}"; return 0; }
     done
-    entry="$(grep -m1 -F "$1|" "$(kcpp_dir)/sources" 2>/dev/null)"
+    entry="$(awk -F'|' -v n="$1" '$1 == n { print; exit }' "$(kcpp_dir)/sources" 2>/dev/null)"
     [[ -n "$entry" ]] && { echo "${entry#*|}"; return 0; }
     return 1
 }
@@ -1254,10 +1260,10 @@ kcpp_unload() {
 
 kcpp_hf_file() {
 
-    # $1 = "repo:quant" -> the GGUF file of that quantization in the repo.
-    local repo="${1%%:*}" quant="${1##*:}" files
-    files="$(curl -fsSL -m 20 "$HF_API/models/$repo" 2>/dev/null |
-        jq -r '.siblings[]?.rfilename | select(test("\\.gguf$"; "i")) | select(test("mmproj"; "i") | not)' 2>/dev/null)"
+    # $1 = "repo:quant" -> "file sha256" of that quantization in the repo.
+    local repo="${1%%:*}" quant="${1##*:}" info files
+    info="$(curl -fsSL -m 20 "$HF_API/models/$repo?blobs=true" 2>/dev/null)"
+    files="$(jq -r '.siblings[]?.rfilename | select(test("\\.gguf$"; "i")) | select(test("mmproj"; "i") | not)' <<< "$info" 2>/dev/null)"
 
     [[ -n "$files" ]] || { error "Can't read $repo on huggingface.co." >&2; return 1; }
 
@@ -1269,14 +1275,34 @@ kcpp_hf_file() {
         error "Pick a smaller quantization or another model." >&2
         return 1
     fi
-    echo "$files"
+    echo "$files $(jq -r --arg f "$files" '.siblings[] | select(.rfilename == $f) | .lfs.sha256 // empty' <<< "$info" 2>/dev/null)"
+}
+
+kcpp_hf_sha256() {
+    # $1 = "repo/file" -> its SHA-256 on Hugging Face (empty if unknown).
+    local repo file
+    repo="$(cut -d/ -f1-2 <<< "$1")"
+    file="$(cut -d/ -f3- <<< "$1")"
+    curl -fsSL -m 20 "$HF_API/models/$repo?blobs=true" 2>/dev/null |
+        jq -r --arg f "$file" '.siblings[]? | select(.rfilename == $f) | .lfs.sha256 // empty' 2>/dev/null
 }
 
 kcpp_download() {
 
-    # $1 = URL, $2 = destination. Resumes a cut download (.part).
+    # $1 = URL, $2 = destination, $3 = expected SHA-256 (optional).
+    # Resumes a cut download (.part); a file that doesn't match its
+    # checksum is deleted.
     mkdir -p "$(dirname "$2")"
     curl -fL --retry 3 --progress-bar -C - -o "$2.part" "$1" || return 1
+
+    if [[ -n "${3:-}" ]]; then
+        info "Checking the file..."
+        if [[ "$(sha256sum "$2.part" | cut -d' ' -f1)" != "$3" ]]; then
+            rm -f "$2.part"
+            error "The downloaded file is damaged (checksum mismatch): try again."
+            return 1
+        fi
+    fi
     mv -f "$2.part" "$2"
 }
 
@@ -1298,15 +1324,15 @@ kcpp_pull_model() {
 
     if [[ "$src" == *:* ]]; then
         file="$(kcpp_hf_file "$src")" || return 1
-        kcpp_download "$HF_SITE/${src%%:*}/resolve/main/$file" \
-            "$(kcpp_dir)/models/$name" || { error "The download of $name failed."; return 1; }
+        kcpp_download "$HF_SITE/${src%%:*}/resolve/main/${file%% *}" \
+            "$(kcpp_dir)/models/$name" "${file#* }" || { error "The download of $name failed."; return 1; }
         [[ "$typed" == "1" ]] && kcpp_register_source "$name" "$src"
         return 0
     fi
 
     # A picture model: becomes the one in use.
     kcpp_download "$HF_SITE/$(cut -d/ -f1-2 <<< "$src")/resolve/main/$(cut -d/ -f3- <<< "$src")" \
-        "$(kcpp_dir)/pictures/$name" || { error "The download of $name failed."; return 1; }
+        "$(kcpp_dir)/pictures/$name" "$(kcpp_hf_sha256 "$src")" || { error "The download of $name failed."; return 1; }
     save_setting KCPP_IMAGE_MODEL "$name"
     kcpp_write_config
     kcpp_unload
@@ -2563,13 +2589,14 @@ $(gpu_devices_yaml groups)
     environment:
       - LLAMA_CACHE=/models
       - HOME=/models
+      # In the environment, not the command line: the models it starts
+      # inherit it, and it doesn't show in the host's process list.
+      - LLAMA_API_KEY=$(server_api_key)
     command:
       - --host
       - "$(server_bind_host)"
       - --port
       - "$LLAMACPP_PORT"
-      - --api-key
-      - "$(server_api_key)"
       - --ctx-size
       - "$(context_length)"
       - --models-max
@@ -2945,6 +2972,13 @@ mongo_exec() {
     docker exec ai-librechat-mongo mongosh --quiet --port "$LC_MONGO_PORT" --eval "$1"
 }
 
+mongo_exec_stdin() {
+    # Same, with the JavaScript on stdin (one statement per line): for
+    # code holding a password, which would otherwise show in the
+    # process list.
+    docker exec -i ai-librechat-mongo mongosh --quiet --port "$LC_MONGO_PORT"
+}
+
 wait_for_mongo() {
     local i
     for i in $(seq 1 30); do
@@ -2980,15 +3014,9 @@ librechat_secure_mongo() {
 
     pass="$(random_hex 24)"     # hex only: safe in the URI and in JavaScript
 
-    if ! mongo_exec "
-        const a = db.getSiblingDB('admin');
-        if (a.getUser('librechat')) {
-            a.updateUser('librechat', { pwd: '$pass' });
-        } else {
-            a.createUser({ user: 'librechat', pwd: '$pass',
-                           roles: [ { role: 'dbOwner', db: 'LibreChat' } ] });
-        }
-        print('ok');" 2>/dev/null | grep -q '^ok$'; then
+    if ! mongo_exec_stdin 2>/dev/null <<EOF | grep -q '^ok$'; then
+const a = db.getSiblingDB('admin'); if (a.getUser('librechat')) { a.updateUser('librechat', { pwd: '$pass' }); } else { a.createUser({ user: 'librechat', pwd: '$pass', roles: [ { role: 'dbOwner', db: 'LibreChat' } ] }); } print('ok');
+EOF
         warning "Couldn't create the database user: it stays without a password for now"
         warning "(Setup > Update tries again)."
         return 1
@@ -3393,6 +3421,9 @@ models_remove() {
         [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#models[@]} )) || return 0
         model="${models[$((choice - 1))]}"
 
+    elif ! installed_models | grep -qxF "$model"; then
+        error "$model is not installed."
+        return 1
     fi
 
     confirm "Remove $model?" || return 0
