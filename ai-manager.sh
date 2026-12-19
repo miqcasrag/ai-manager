@@ -134,12 +134,12 @@ MODEL_CATALOG=(
     "ollama|vision|gemma4:e2b-it-qat|4.3|reads pictures, light"
     "ollama|vision|qwen3.5:4b|3.4|reads pictures, good Spanish"
 
-    "llamacpp|chat|google/gemma-4-26B-A4B-it-qat-q4_0-gguf:q4_0|16|MoE ~4B active, multilingual"
+    "llamacpp|chat|ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0|15|MoE ~4B active, multilingual"
     "llamacpp|chat|ggml-org/gpt-oss-20b-GGUF:mxfp4|14|MoE ~3.6B active, OpenAI"
-    "llamacpp|chat|google/gemma-4-12B-it-qat-q4_0-gguf:q4_0|7.2|dense, multilingual"
+    "llamacpp|chat|ggml-org/gemma-4-12B-it-GGUF:Q4_0|7.4|dense, multilingual"
     "llamacpp|chat|ibm-granite/granite-4.2-8b-GGUF:Q4_K_M|5.0|dense"
     "llamacpp|chat|MaziyarPanahi/Qwen3-8B-GGUF:Q4_K_M|5.0|dense"
-    "llamacpp|chat|google/gemma-4-E4B-it-qat-q4_0-gguf:q4_0|6.1|light all-rounder, multilingual"
+    "llamacpp|chat|ggml-org/gemma-4-E4B-it-GGUF:Q4_0|5.2|light all-rounder, multilingual"
     "llamacpp|chat|MaziyarPanahi/Qwen3-4B-GGUF:Q4_K_M|2.5|light"
     "llamacpp|code|unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M|19|MoE ~3B active, best coder"
     "llamacpp|code|ggml-org/gpt-oss-20b-GGUF:mxfp4|14|MoE ~3.6B active, reasoning + code"
@@ -148,10 +148,10 @@ MODEL_CATALOG=(
     "llamacpp|fast|bartowski/Qwen_Qwen3-30B-A3B-GGUF:Q4_K_M|19|MoE ~3B active, large but quick"
     "llamacpp|fast|ibm-granite/granite-4.2-3b-GGUF:Q4_K_M|2.0|small"
     "llamacpp|fast|MaziyarPanahi/Qwen3-1.7B-GGUF:Q4_K_M|1.1|tiny"
-    "llamacpp|vision|google/gemma-4-26B-A4B-it-qat-q4_0-gguf:q4_0|16|reads pictures, MoE ~4B active"
-    "llamacpp|vision|google/gemma-4-12B-it-qat-q4_0-gguf:q4_0|7.2|reads pictures, multilingual"
-    "llamacpp|vision|google/gemma-4-E4B-it-qat-q4_0-gguf:q4_0|6.1|reads pictures, multilingual"
-    "llamacpp|vision|google/gemma-4-E2B-it-qat-q4_0-gguf:q4_0|4.3|reads pictures, light"
+    "llamacpp|vision|ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0|15|reads pictures, MoE ~4B active"
+    "llamacpp|vision|ggml-org/gemma-4-12B-it-GGUF:Q4_0|7.4|reads pictures, multilingual"
+    "llamacpp|vision|ggml-org/gemma-4-E4B-it-GGUF:Q4_0|5.2|reads pictures, multilingual"
+    "llamacpp|vision|ggml-org/gemma-4-E2B-it-GGUF:Q4_0|3.4|reads pictures, light"
 
     "localai|chat|qwen3.5-35b-a3b|22|MoE ~3B active, top quality"
     "localai|chat|gemma-4-26b-a4b-it-qat-q4_0|16|MoE ~4B active, multilingual"
@@ -1125,7 +1125,8 @@ llamacpp_pull_model() {
 
     body="$(jq -cn --arg m "$model" '{model: $m}')"
     if ! server_api POST /models "$body" >/dev/null; then
-        error "llama.cpp refused $model (check the name: repo:quant on huggingface.co)."
+        error "llama.cpp refused $model: Server > Logs shows why (a wrong repo:quant name,"
+        error "or no file in the repo named with that quantization)."
         return 1
     fi
 
@@ -3104,9 +3105,16 @@ wait_for_ui() {
 
     # The first start of Open WebUI takes a while (it prepares its
     # database and downloads a small model for document search).
-    local i
+    # A server's own page may answer with an error code before it has a
+    # model (or without the key): any answer means it's up.
+    local i code
     for i in $(seq 1 90); do
-        curl -fsS -o /dev/null "$(local_url)" 2>/dev/null && return 0
+        if [[ "$(client_kind)" == "builtin" ]]; then
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 "$(local_url)" 2>/dev/null)"
+            [[ -n "$code" && "$code" != "000" ]] && return 0
+        else
+            curl -fsS -o /dev/null "$(local_url)" 2>/dev/null && return 0
+        fi
         sleep 2
     done
     return 1
