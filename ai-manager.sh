@@ -4082,9 +4082,13 @@ toggle_web_search() {
         save_setting WEB_SEARCH 0
         info "Turning web search off..."
     else
-        for p in "$SEARXNG_PORT" "$MCP_SEARXNG_PORT"; do
-            if port_in_use "$p"; then
-                error "Port $p is in use by another program: web search needs it."
+        # Unless they're ours, already running for the agent.
+        local ours
+        ours="$(docker ps --format '{{.Names}}' 2>/dev/null)"
+        for p in "$SEARXNG_PORT:ai-searxng" "$MCP_SEARXNG_PORT:ai-mcp-searxng"; do
+            grep -qx "${p#*:}" <<< "$ours" && continue
+            if port_in_use "${p%%:*}"; then
+                error "Port ${p%%:*} is in use by another program: web search needs it."
                 return 1
             fi
         done
@@ -4478,7 +4482,10 @@ hermes_configure() {
 
     hermes_cli config set model.provider custom >/dev/null 2>&1
     hermes_cli config set model.base_url "$base" >/dev/null 2>&1
-    hermes_cli config set model.api_key "$key" >/dev/null 2>&1
+    # The key itself goes in its .env, not on a command line (visible in
+    # the process list): the config refers to it.
+    # shellcheck disable=SC2016
+    hermes_cli config set model.api_key '${AI_SERVER_KEY}' >/dev/null 2>&1
     hermes_cli config set model.default "$(agent_model)" >/dev/null 2>&1
     hermes_cli config set model.context_length "$(agent_context)" >/dev/null 2>&1
     [[ "$(server_kind)" == "ollama" ]] &&
@@ -4490,6 +4497,7 @@ hermes_configure() {
     # Messaging (its .env, yours only).
     [[ -f "$env" ]] || { : > "$env"; }
     chmod 600 "$env"
+    env_set "$env" AI_SERVER_KEY "$key"
     if [[ -n "$(get_setting TELEGRAM_TOKEN)" ]]; then
         env_set "$env" TELEGRAM_BOT_TOKEN "$(get_setting TELEGRAM_TOKEN)"
         env_set "$env" TELEGRAM_ALLOWED_USERS "$(get_setting TELEGRAM_USER_ID)"
