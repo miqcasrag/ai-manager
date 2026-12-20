@@ -96,10 +96,15 @@ and remembers; needs a 64K context, slow on CPU). You chat with it on
 Telegram (create a bot with @BotFather, paste its token and pair your
 account) or, with OpenClaw and Hermes, on WhatsApp (linked as a
 WhatsApp Web device by scanning a QR code: unofficial, best on a
-separate number). Only your account can use it. It uses this
-machine's server and the private SearXNG, runs as your user with no new
-privileges, keeps its memory and files in `ai/data/agent`. Nothing is
-opened to the internet: it connects out to Telegram or WhatsApp.
+separate number). Only your account can use it.
+
+The agent is isolated: it runs in an internal Docker network with no way
+out of its own, where it reaches only the server, SearXNG and the MCP
+server. Telegram, WhatsApp and the web go through a small proxy
+(Squid) that refuses private addresses, so it can't reach the home
+network, Tailscale or other services on this machine. It runs as your
+user and keeps its memory and files in `ai/data/agent`. Nothing is
+opened to the internet: it connects out.
 
 Works best with models that use tools well (gpt-oss 20B, Qwen3.6
 35B-A3B) and a context of 16K or more; KoboldCpp's tool use is limited.

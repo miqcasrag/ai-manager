@@ -93,15 +93,15 @@ SEARXNG_IMAGE="docker.io/searxng/searxng:latest"
 MCP_SEARXNG_PORT=8889
 MCP_SEARXNG_IMAGE="docker.io/isokoliuk/mcp-searxng:latest"
 
-# Personal agent (optional), reached on Telegram; its own gateway on
-# 127.0.0.1 only.
+# Personal agent (optional), reached on Telegram or WhatsApp; its own
+# gateway stays inside its container.
 ZEROCLAW_PORT=42617
 ZEROCLAW_IMAGE="ghcr.io/zeroclaw-labs/zeroclaw:latest"
 OPENCLAW_PORT=18789
 OPENCLAW_IMAGE="ghcr.io/openclaw/openclaw:latest"
 HERMES_IMAGE="docker.io/nousresearch/hermes-agent:latest"
-# Hermes' WhatsApp bridge (loopback; its default 3000 is Open WebUI's).
-HERMES_WA_PORT=3011
+# The agent's only way out: a proxy that refuses private addresses.
+AGENT_PROXY_IMAGE="docker.io/ubuntu/squid:latest"
 
 # The chat page and its databases: always Low (they use little CPU,
 # and other services come first).
@@ -2516,12 +2516,12 @@ ollama_service_yaml() {
   ollama:
     image: $(server_image)
     container_name: $OLLAMA_CONTAINER
-    network_mode: host
+$(server_net_yaml)
     user: "$uid:$gid"
     cpu_shares: $(cpu_shares)$cap
 $(gpu_devices_yaml groups)
     environment:
-      - OLLAMA_HOST=127.0.0.1:$OLLAMA_PORT
+      - OLLAMA_HOST=0.0.0.0:$OLLAMA_PORT
       - OLLAMA_KEEP_ALIVE=$(current_keep_alive)
       - OLLAMA_CONTEXT_LENGTH=$(context_length)
       - OLLAMA_MAX_LOADED_MODELS=1
@@ -2533,6 +2533,27 @@ $(gpu_devices_yaml groups)
     restart: unless-stopped
 
 EOF
+}
+
+server_net_yaml() {
+
+    # The server in its own Docker network, its port published on
+    # server_bind_host (127.0.0.1, or the home network when its own page
+    # is the client). With a personal agent it also joins the agent's
+    # isolated network, where the agent reaches it by name.
+    local port
+    port="$(server_port)"
+    echo "    ports:"
+    echo "      - \"$(server_bind_host):$port:$port\""
+    agent_networks_yaml
+}
+
+agent_networks_yaml() {
+    # For the services the agent may reach: its network too.
+    [[ -n "$(agent_kind)" ]] || return 0
+    echo "    networks:"
+    echo "      - default"
+    echo "      - agent"
 }
 
 server_bind_host() {
@@ -2603,7 +2624,7 @@ llamacpp_service_yaml() {
   llamacpp:
     image: $image
     container_name: $LLAMACPP_CONTAINER
-    network_mode: host
+$(server_net_yaml)
     user: "$uid:$gid"
 $(common_limits_yaml)
 $(gpu_devices_yaml groups)
@@ -2615,7 +2636,7 @@ $(gpu_devices_yaml groups)
       - LLAMA_API_KEY=$(server_api_key)
     command:
       - --host
-      - "$(server_bind_host)"
+      - "0.0.0.0"
       - --port
       - "$LLAMACPP_PORT"
       - --ctx-size
@@ -2652,12 +2673,12 @@ localai_service_yaml() {
   localai:
     image: $image
     container_name: $LOCALAI_CONTAINER
-    network_mode: host
+$(server_net_yaml)
     init: true
 $(common_limits_yaml)
 $(gpu_devices_yaml)
     environment:
-      - LOCALAI_ADDRESS=$(server_bind_host):$LOCALAI_PORT
+      - LOCALAI_ADDRESS=0.0.0.0:$LOCALAI_PORT
       - LOCALAI_UID=$uid
       - LOCALAI_GID=$gid
       - LOCALAI_API_KEY=$(server_api_key)$auth
@@ -2681,8 +2702,7 @@ koboldcpp_service_yaml() {
     # one of the files in /models loads it, one at a time, with the
     # options in /config/base.kcpps; after "Keep in memory" without use
     # it unloads. Only its own port is published (its router also opens
-    # an internal one), so it isn't on the host network. Runs as root:
-    # its folders are mounted read-only.
+    # an internal one). Runs as root: its folders are mounted read-only.
     local ro=":ro"
     selinux_active && ro=":ro,z"
     kcpp_write_config
@@ -2691,8 +2711,7 @@ koboldcpp_service_yaml() {
   koboldcpp:
     image: $KOBOLDCPP_IMAGE
     container_name: $KOBOLDCPP_CONTAINER
-    ports:
-      - "$(server_bind_host):$KOBOLDCPP_PORT:$KOBOLDCPP_PORT"
+$(server_net_yaml)
 $(common_limits_yaml)
 $(gpu_devices_yaml)
     environment:
@@ -3996,6 +4015,7 @@ websearch_services_yaml() {
     container_name: ai-searxng
     ports:
       - "127.0.0.1:$SEARXNG_PORT:8080"
+$(agent_networks_yaml)
     cpu_shares: $CLIENT_CPU_SHARES
     environment:
       - SEARXNG_BASE_URL=$(websearch_url)/
@@ -4020,6 +4040,7 @@ YAML
     container_name: ai-mcp-searxng
     ports:
       - "127.0.0.1:$MCP_SEARXNG_PORT:3000"
+$(agent_networks_yaml)
     cpu_shares: $CLIENT_CPU_SHARES
     depends_on:
       - searxng
@@ -4155,15 +4176,6 @@ agent_label() {
     esac
 }
 
-agent_port_for() {
-    # $1 = kind -> the port it listens on (127.0.0.1).
-    case "$1" in
-        openclaw) echo "$OPENCLAW_PORT" ;;
-        hermes)   echo "$HERMES_WA_PORT" ;;
-        *)        echo "$ZEROCLAW_PORT" ;;
-    esac
-}
-
 agent_model() {
     # The chat's default model unless one was chosen for the agent (one
     # model in RAM for both).
@@ -4194,6 +4206,82 @@ mcp_needed() {
         [[ "$(agent_kind)" == "openclaw" || "$(agent_kind)" == "hermes" ]]
 }
 
+# Inside the agent's isolated network, everything goes by service name.
+agent_server_url() {
+    echo "http://$(server_service):$(server_port)"
+}
+
+agent_openai_url() {
+    echo "$(agent_server_url)/v1"
+}
+
+AGENT_SEARXNG_URL="http://searxng:8080"
+AGENT_MCP_URL="http://mcp-searxng:3000/mcp"
+AGENT_PROXY_URL="http://agent-proxy:3128"
+
+agent_proxy_env_yaml() {
+    # The agent's way out to Telegram, WhatsApp and the web; its own
+    # services go direct.
+    cat <<YAML
+      - HTTP_PROXY=$AGENT_PROXY_URL
+      - HTTPS_PROXY=$AGENT_PROXY_URL
+      - http_proxy=$AGENT_PROXY_URL
+      - https_proxy=$AGENT_PROXY_URL
+      - NO_PROXY=$(server_service),searxng,mcp-searxng,localhost,127.0.0.1
+      - no_proxy=$(server_service),searxng,mcp-searxng,localhost,127.0.0.1
+      - NODE_USE_ENV_PROXY=1
+YAML
+}
+
+write_agent_proxy_config() {
+
+    # Squid: only web ports (80, and 443 for HTTPS), never a private
+    # address (home network, Tailscale, Docker, this machine), checked
+    # after the name is resolved. Nothing cached or logged.
+    local dir="$DATA_DIR/agent-proxy"
+    mkdir -p "$dir"
+    cat > "$dir/squid.conf" <<CONF
+# Generated by ai-manager.sh -- changes are overwritten.
+http_port 3128
+
+acl private_dst dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4
+acl private_dst dst ::1 fc00::/7 fe80::/10 ff00::/8
+acl web_ports port 80 443
+acl SSL_ports port 443
+acl CONNECT method CONNECT
+
+http_access deny private_dst
+http_access deny !web_ports
+http_access deny CONNECT !SSL_ports
+http_access allow all
+
+cache deny all
+access_log none
+via off
+forwarded_for delete
+CONF
+    chmod 644 "$dir/squid.conf"
+}
+
+agent_proxy_service_yaml() {
+    local z
+    z="$(volume_label)"
+    write_agent_proxy_config
+    cat <<YAML
+
+  agent-proxy:
+    image: $AGENT_PROXY_IMAGE
+    container_name: ai-agent-proxy
+    networks:
+      - default
+      - agent
+    cpu_shares: $CLIENT_CPU_SHARES
+    volumes:
+      - ./data/agent-proxy/squid.conf:/etc/squid/squid.conf:ro$( [[ -n "$z" ]] && echo ",z")
+    restart: unless-stopped
+YAML
+}
+
 write_agent_env() {
 
     # Secrets for the agent container (mode 600): server key, Telegram
@@ -4211,7 +4299,7 @@ write_agent_env() {
         echo "HERMES_GID=$(id -g)" >> "$env"
     elif [[ "$(agent_kind)" == "zeroclaw" ]]; then
         {
-            echo "SEARXNG_INSTANCE_URL=$(websearch_url)"
+            echo "SEARXNG_INSTANCE_URL=$AGENT_SEARXNG_URL"
             [[ "$(server_kind)" != "ollama" ]] &&
                 echo "ZEROCLAW_providers__models__$(zeroclaw_slot)__home__api_key=$key"
             if [[ -n "$token" ]]; then
@@ -4244,7 +4332,7 @@ zeroclaw_slot() {
 }
 
 zeroclaw_server_uri() {
-    [[ "$(server_kind)" == "ollama" ]] && echo "$OLLAMA_URL" || echo "$(server_openai_url)"
+    [[ "$(server_kind)" == "ollama" ]] && agent_server_url || agent_openai_url
 }
 
 write_zeroclaw_config() {
@@ -4267,17 +4355,17 @@ port = $ZEROCLAW_PORT
 require_pairing = true
 
 [providers.models.ollama.home]
-uri = "$OLLAMA_URL"
+uri = "http://ollama:$OLLAMA_PORT"
 model = "$(agent_model)"
 timeout_secs = 900
 
 [providers.models.llamacpp.home]
-uri = "http://127.0.0.1:$LLAMACPP_PORT/v1"
+uri = "http://llamacpp:$LLAMACPP_PORT/v1"
 model = "$(agent_model)"
 timeout_secs = 900
 
 [providers.models.custom.home]
-uri = "$(server_openai_url)"
+uri = "$(agent_openai_url)"
 model = "$(agent_model)"
 native_tools = true
 timeout_secs = 900
@@ -4285,7 +4373,7 @@ timeout_secs = 900
 [web_search]
 enabled = true
 search_provider = "searxng"
-searxng_instance_url = "$(websearch_url)"
+searxng_instance_url = "$AGENT_SEARXNG_URL"
 
 [channels.telegram.home]
 enabled = false
@@ -4318,13 +4406,13 @@ write_openclaw_config() {
     ctx="$(agent_context)"
 
     if [[ "$(server_kind)" == "ollama" ]]; then
-        provider="$(jq -n --arg url "$OLLAMA_URL" --arg m "$model" --argjson ctx "$ctx" '{
+        provider="$(jq -n --arg url "$(agent_server_url)" --arg m "$model" --argjson ctx "$ctx" '{
             ollama: { baseUrl: $url, apiKey: "ollama-local", api: "ollama", timeoutSeconds: 900,
                       models: [ { id: $m, name: $m, input: ["text"], contextTokens: $ctx,
                                   params: { num_ctx: $ctx } } ] } }')"
         model="ollama/$model"
     else
-        provider="$(jq -n --arg url "$(server_openai_url)" --arg key "$(server_api_key)" \
+        provider="$(jq -n --arg url "$(agent_openai_url)" --arg key "$(server_api_key)" \
                           --arg m "$model" --argjson ctx "$ctx" '{
             local: { baseUrl: $url, apiKey: $key, api: "openai-completions", timeoutSeconds: 900,
                      models: [ { id: $m, name: $m, input: ["text"], contextWindow: $ctx } ] } }')"
@@ -4339,13 +4427,13 @@ write_openclaw_config() {
 
     jq -n --argjson providers "$provider" --arg model "$model" \
           --argjson port "$OPENCLAW_PORT" \
-          --arg mcp "http://127.0.0.1:$MCP_SEARXNG_PORT/mcp" \
+          --arg mcp "$AGENT_MCP_URL" --arg proxy "$AGENT_PROXY_URL" \
           --arg wa "$wa_num" --argjson waself "$wa_self" \
           --argjson tg "$( [[ -n "$(get_setting TELEGRAM_TOKEN)" ]] && echo true || echo false)" '{
         gateway: { mode: "local", bind: "loopback", port: $port, auth: { mode: "token" } },
         models: { mode: "merge", providers: $providers },
         agents: { defaults: { model: { primary: $model }, workspace: "/data/workspace" } },
-        channels: ({ telegram: { enabled: $tg, dmPolicy: "pairing" } }
+        channels: ({ telegram: { enabled: $tg, dmPolicy: "pairing", proxy: $proxy } }
             + (if $wa != "" then { whatsapp: { dmPolicy: "allowlist", allowFrom: [$wa],
                                                groupPolicy: "allowlist", groupAllowFrom: [$wa],
                                                selfChatMode: $waself } } else {} end)),
@@ -4356,15 +4444,26 @@ write_openclaw_config() {
 
 agent_service_yaml() {
 
-    # Host networking (it reaches the server, SearXNG and the MCP server
-    # on 127.0.0.1) with its own gateway on 127.0.0.1 only. Runs as your
-    # user, no new privileges, Low CPU priority.
+    # Isolated: the agent is only on the "agent" network, which Docker
+    # marks internal (no way out). There it reaches the server, SearXNG
+    # and the MCP server by name, and the outside (Telegram, WhatsApp,
+    # the web) only through agent-proxy, which refuses private
+    # addresses: not the home network, Tailscale or this machine. Runs
+    # as your user, Low CPU priority. Its own gateway stays inside it.
     [[ -n "$(agent_kind)" ]] || return 0
-    local uid gid z
+    local uid gid z deps
     uid="$(id -u)"
     gid="$(id -g)"
     z="$(volume_label)"
     write_agent_env
+
+    deps="      - $(server_service)
+      - searxng
+      - agent-proxy"
+    mcp_needed && deps="$deps
+      - mcp-searxng"
+
+    agent_proxy_service_yaml
 
     if [[ "$(agent_kind)" == "hermes" ]]; then
         # Its init (s6) starts as root, maps its user to yours
@@ -4375,12 +4474,14 @@ agent_service_yaml() {
   agent:
     image: $HERMES_IMAGE
     container_name: ai-agent
-    network_mode: host
+    networks:
+      - agent
     cpu_shares: $CLIENT_CPU_SHARES
     depends_on:
-      - searxng
-      - mcp-searxng
+$deps
     env_file: ./agent.env
+    environment:
+$(agent_proxy_env_yaml)
     command: ["gateway", "run"]
     volumes:
       - ./data/agent:/opt/data$z
@@ -4393,13 +4494,15 @@ YAML
   agent:
     image: $ZEROCLAW_IMAGE
     container_name: ai-agent
-    network_mode: host
+    networks:
+      - agent
     user: "$uid:$gid"
     cpu_shares: $CLIENT_CPU_SHARES
     depends_on:
-      - searxng
+$deps
     env_file: ./agent.env
     environment:
+$(agent_proxy_env_yaml)
       - HOME=/zeroclaw-data
       - ZEROCLAW_DATA_DIR=/zeroclaw-data/data
       - ZEROCLAW_gateway__host=127.0.0.1
@@ -4407,6 +4510,7 @@ YAML
       - ZEROCLAW_agents__main__model_provider=$(zeroclaw_slot).home
       - "ZEROCLAW_providers__models__$(zeroclaw_slot)__home__uri=$(zeroclaw_server_uri)"
       - "ZEROCLAW_providers__models__$(zeroclaw_slot)__home__model=$(agent_model)"
+      - ZEROCLAW_web_search__searxng_instance_url=$AGENT_SEARXNG_URL
     volumes:
       - ./data/agent:/zeroclaw-data$z
     security_opt:
@@ -4420,15 +4524,16 @@ YAML
   agent:
     image: $OPENCLAW_IMAGE
     container_name: ai-agent
-    network_mode: host
+    networks:
+      - agent
     user: "$uid:$gid"
     init: true
     cpu_shares: $CLIENT_CPU_SHARES
     depends_on:
-      - searxng
-      - mcp-searxng
+$deps
     env_file: ./agent.env
     environment:
+$(agent_proxy_env_yaml)
       - HOME=/data
       - OPENCLAW_HOME=/data
       - OPENCLAW_STATE_DIR=/data/.openclaw
@@ -4447,6 +4552,14 @@ YAML
     restart: unless-stopped
 YAML
     fi
+
+    # The isolated network (last in the file).
+    cat <<YAML
+
+networks:
+  agent:
+    internal: true
+YAML
 }
 
 agent_apply() {
@@ -4472,11 +4585,10 @@ hermes_configure() {
         sleep 2
     done
 
+    base="$(agent_openai_url)"
     if [[ "$(server_kind)" == "ollama" ]]; then
-        base="$OLLAMA_URL/v1"
         key="ollama"
     else
-        base="$(server_openai_url)"
         key="$(server_api_key)"
     fi
 
@@ -4491,8 +4603,7 @@ hermes_configure() {
     [[ "$(server_kind)" == "ollama" ]] &&
         hermes_cli config set model.ollama_num_ctx "$(agent_context)" >/dev/null 2>&1
     hermes_cli config set terminal.cwd /opt/data/workspace >/dev/null 2>&1
-    hermes_cli config set mcp_servers.websearch.url "http://127.0.0.1:$MCP_SEARXNG_PORT/mcp" >/dev/null 2>&1
-    hermes_cli config set platforms.whatsapp.extra.bridge_port "$HERMES_WA_PORT" >/dev/null 2>&1
+    hermes_cli config set mcp_servers.websearch.url "$AGENT_MCP_URL" >/dev/null 2>&1
 
     # Messaging (its .env, yours only).
     [[ -f "$env" ]] || { : > "$env"; }
@@ -4553,12 +4664,11 @@ install_agent() {
         confirm "Install it anyway?" || return 0
     fi
 
-    # Its gateway's port, and SearXNG's and the MCP server's unless they
-    # are ours, already running for the chat's web search.
+    # SearXNG's and the MCP server's ports, unless they are ours, already
+    # running for the chat's web search.
     local ours
     ours="$(docker ps --format '{{.Names}}' 2>/dev/null)"
-    for p in "$(agent_port_for "$choice")" \
-             "$SEARXNG_PORT:ai-searxng" "$MCP_SEARXNG_PORT:ai-mcp-searxng"; do
+    for p in "$SEARXNG_PORT:ai-searxng" "$MCP_SEARXNG_PORT:ai-mcp-searxng"; do
         [[ "$p" == *:* ]] && grep -qx "${p#*:}" <<< "$ours" && continue
         if port_in_use "${p%%:*}"; then
             error "Port ${p%%:*} is in use by another program: the agent needs it."
@@ -4569,7 +4679,7 @@ install_agent() {
     save_setting AGENT "$choice"
     info "Installing $(agent_label) (downloads its image the first time)..."
     write_interface_files "$(default_model)"
-    if ! compose pull agent searxng >/dev/null 2>&1 || ! compose up -d --remove-orphans >/dev/null 2>&1; then
+    if ! compose pull agent agent-proxy searxng >/dev/null 2>&1 || ! compose up -d --remove-orphans >/dev/null 2>&1; then
         error "Could not start $(agent_label): check Agents > Agent logs."
         return 1
     fi
@@ -4599,7 +4709,7 @@ remove_agent() {
     label="$(agent_label)"
     save_setting AGENT ""
     agent_apply
-    docker rmi "$ZEROCLAW_IMAGE" "$OPENCLAW_IMAGE" "$HERMES_IMAGE" >/dev/null 2>&1
+    docker rmi "$ZEROCLAW_IMAGE" "$OPENCLAW_IMAGE" "$HERMES_IMAGE" "$AGENT_PROXY_IMAGE" >/dev/null 2>&1
     rm -f "$APP_DIR/agent.env"
     success "$label removed."
 
