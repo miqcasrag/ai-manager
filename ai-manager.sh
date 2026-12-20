@@ -1069,7 +1069,7 @@ installed_models() {
 }
 
 model_installed() {
-    installed_models | grep -qxF "$1"
+    installed_models | grep -qixF "$1"
 }
 
 server_loaded_models() {
@@ -1147,18 +1147,37 @@ llamacpp_pull_model() {
         return 1
     fi
 
+    # Its entry may be listed with another case; a model already on disk
+    # can skip "downloading". Ends when it's listed as ready, fails if
+    # the download stops, and says so if nothing moves for 10 minutes
+    # (the download may still go on in the server).
+    local value last=-1 still=0
+    info "Downloading (it may stay at 0% for a while while it starts)..."
     while true; do
         sleep 2
-        status="$(server_api GET /models | jq -c --arg m "$model" '.data[]? | select(.id == $m) | .status' 2>/dev/null)"
-        case "$(jq -r '.value // empty' <<< "$status" 2>/dev/null)" in
+        status="$(server_api GET /models | jq -c --arg m "${model,,}" --arg r "${model%%:*}" '
+            [.data[]?] as $all
+            | ([$all[] | select((.id | ascii_downcase) == $m
+                                or ((.aliases // []) | map(ascii_downcase) | index($m)))]
+               + [$all[] | select(.id | ascii_downcase | startswith($r | ascii_downcase))])
+            | map(.status) | first // empty' 2>/dev/null)"
+        value="$(jq -r '.value // empty' <<< "$status" 2>/dev/null)"
+
+        case "$value" in
             downloading)
-                got="$(jq '[.progress[]?.done] | add // 0' <<< "$status")"
-                total="$(jq '[.progress[]?.total] | add // 0' <<< "$status")"
+                got="$(jq '[.progress // {} | .[]? | .done // 0] | add // 0' <<< "$status")"
+                total="$(jq '[.progress // {} | .[]? | .total // 0] | add // 0' <<< "$status")"
                 progress_line "$got" "$total"
+                if [[ "$got" == "$last" ]]; then
+                    still=$((still + 2))
+                else
+                    still=0
+                    last="$got"
+                fi
                 ;;
             incomplete)
                 echo >&2
-                error "The download of $model stopped before the end."
+                error "The download of $model stopped before the end: download it again to resume."
                 return 1
                 ;;
             unloaded|loaded|sleeping|loading)
@@ -1166,10 +1185,22 @@ llamacpp_pull_model() {
                 return 0
                 ;;
             *)
-                # Not listed (yet, or the download failed and was dropped).
-                [[ -n "$status" ]] || { sleep 3; model_installed "$model" && { echo >&2; return 0; }; }
+                # Not listed yet (or under a name of its own): ready once
+                # it shows among the installed models.
+                still=$((still + 2))
+                if model_installed "$model"; then
+                    echo >&2
+                    return 0
+                fi
                 ;;
         esac
+
+        if (( still >= 600 )); then
+            echo >&2
+            warning "No progress for 10 minutes. The download may still be going on in"
+            warning "llama.cpp: check Server > Logs, and Models > Remove to see if it's there."
+            return 1
+        fi
     done
 }
 
