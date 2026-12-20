@@ -99,6 +99,9 @@ ZEROCLAW_PORT=42617
 ZEROCLAW_IMAGE="ghcr.io/zeroclaw-labs/zeroclaw:latest"
 OPENCLAW_PORT=18789
 OPENCLAW_IMAGE="ghcr.io/openclaw/openclaw:latest"
+HERMES_IMAGE="docker.io/nousresearch/hermes-agent:latest"
+# Hermes' WhatsApp bridge (loopback; its default 3000 is Open WebUI's).
+HERMES_WA_PORT=3011
 
 # The chat page and its databases: always Low (they use little CPU,
 # and other services come first).
@@ -4127,15 +4130,15 @@ toggle_web_search() {
 }
 
 # ------------------------------------------------------------
-# Personal agent (optional): ZeroClaw or OpenClaw in its own container,
-# talking to this machine's server and searching with the private
-# SearXNG. You chat with it on Telegram (it connects out to Telegram:
-# no port is opened). It runs as your user, sees only ./data/agent,
-# and asks on Telegram before risky actions.
+# Personal agent (optional): ZeroClaw, OpenClaw or Hermes in its own
+# container, talking to this machine's server and searching with the
+# private SearXNG. You chat with it on Telegram or WhatsApp (it
+# connects out: no port is opened). It runs as your user, sees only
+# ./data/agent, and only your account can talk to it.
 # ------------------------------------------------------------
 
 agent_kind() {
-    # "" (none) | zeroclaw | openclaw
+    # "" (none) | zeroclaw | openclaw | hermes
     get_setting AGENT
 }
 
@@ -4143,16 +4146,18 @@ agent_label() {
     case "$(agent_kind)" in
         zeroclaw) echo "ZeroClaw" ;;
         openclaw) echo "OpenClaw" ;;
+        hermes)   echo "Hermes" ;;
         *)        echo "none" ;;
     esac
 }
 
-agent_port() {
-    [[ "$(agent_kind)" == "openclaw" ]] && echo "$OPENCLAW_PORT" || echo "$ZEROCLAW_PORT"
-}
-
-agent_image() {
-    [[ "$(agent_kind)" == "openclaw" ]] && echo "$OPENCLAW_IMAGE" || echo "$ZEROCLAW_IMAGE"
+agent_port_for() {
+    # $1 = kind -> the port it listens on (127.0.0.1).
+    case "$1" in
+        openclaw) echo "$OPENCLAW_PORT" ;;
+        hermes)   echo "$HERMES_WA_PORT" ;;
+        *)        echo "$ZEROCLAW_PORT" ;;
+    esac
 }
 
 agent_model() {
@@ -4162,10 +4167,12 @@ agent_model() {
 }
 
 agent_context() {
-    # Agents send long instructions and tool lists: at least 16K.
-    local ctx
+    # Agents send long instructions and tool lists: at least 16K (Hermes
+    # asks for 64K with local models).
+    local ctx min=16384
+    [[ "$(agent_kind)" == "hermes" ]] && min=65536
     ctx="$(context_length)"
-    (( ctx < 16384 )) && ctx=16384
+    (( ctx < min )) && ctx=$min
     echo "$ctx"
 }
 
@@ -4180,7 +4187,7 @@ searxng_needed() {
 mcp_needed() {
     # The MCP server: LibreChat's web search, and OpenClaw's.
     { websearch_enabled && [[ "$(client_kind)" == "librechat" ]]; } ||
-        [[ "$(agent_kind)" == "openclaw" ]]
+        [[ "$(agent_kind)" == "openclaw" || "$(agent_kind)" == "hermes" ]]
 }
 
 write_agent_env() {
@@ -4194,7 +4201,11 @@ write_agent_env() {
     : > "$env"
     chmod 600 "$env"
 
-    if [[ "$(agent_kind)" == "zeroclaw" ]]; then
+    if [[ "$(agent_kind)" == "hermes" ]]; then
+        # Hermes reads its own .env (written by hermes_configure).
+        echo "HERMES_UID=$(id -u)" >> "$env"
+        echo "HERMES_GID=$(id -g)" >> "$env"
+    elif [[ "$(agent_kind)" == "zeroclaw" ]]; then
         {
             echo "SEARXNG_INSTANCE_URL=$(websearch_url)"
             [[ "$(server_kind)" != "ollama" ]] &&
@@ -4316,14 +4327,24 @@ write_openclaw_config() {
         model="local/$model"
     fi
 
+    # WhatsApp: only your number; with your own number (no second one)
+    # you talk to it in your chat with yourself.
+    local wa_num wa_self
+    wa_num="$(get_setting WHATSAPP_NUMBER)"
+    wa_self="$( [[ "$(get_setting WHATSAPP_OWN)" == "1" ]] && echo true || echo false)"
+
     jq -n --argjson providers "$provider" --arg model "$model" \
           --argjson port "$OPENCLAW_PORT" \
           --arg mcp "http://127.0.0.1:$MCP_SEARXNG_PORT/mcp" \
+          --arg wa "$wa_num" --argjson waself "$wa_self" \
           --argjson tg "$( [[ -n "$(get_setting TELEGRAM_TOKEN)" ]] && echo true || echo false)" '{
         gateway: { mode: "local", bind: "loopback", port: $port, auth: { mode: "token" } },
         models: { mode: "merge", providers: $providers },
         agents: { defaults: { model: { primary: $model }, workspace: "/data/workspace" } },
-        channels: { telegram: { enabled: $tg, dmPolicy: "pairing" } },
+        channels: ({ telegram: { enabled: $tg, dmPolicy: "pairing" } }
+            + (if $wa != "" then { whatsapp: { dmPolicy: "allowlist", allowFrom: [$wa],
+                                               groupPolicy: "allowlist", groupAllowFrom: [$wa],
+                                               selfChatMode: $waself } } else {} end)),
         mcp: { servers: { websearch: { url: $mcp, transport: "streamable-http", enabled: true } } }
     }' > "$dir/openclaw.json"
     chmod 600 "$dir/openclaw.json"
@@ -4341,7 +4362,27 @@ agent_service_yaml() {
     z="$(volume_label)"
     write_agent_env
 
-    if [[ "$(agent_kind)" == "zeroclaw" ]]; then
+    if [[ "$(agent_kind)" == "hermes" ]]; then
+        # Its init (s6) starts as root, maps its user to yours
+        # (HERMES_UID/GID) and runs the gateway as that user.
+        mkdir -p "$DATA_DIR/agent/workspace"
+        cat <<YAML
+
+  agent:
+    image: $HERMES_IMAGE
+    container_name: ai-agent
+    network_mode: host
+    cpu_shares: $CLIENT_CPU_SHARES
+    depends_on:
+      - searxng
+      - mcp-searxng
+    env_file: ./agent.env
+    command: ["gateway", "run"]
+    volumes:
+      - ./data/agent:/opt/data$z
+    restart: unless-stopped
+YAML
+    elif [[ "$(agent_kind)" == "zeroclaw" ]]; then
         write_zeroclaw_config
         cat <<YAML
 
@@ -4408,6 +4449,58 @@ agent_apply() {
     # Rewrites the files and (re)creates what changed.
     write_interface_files "$(default_model)"
     compose up -d --remove-orphans >/dev/null 2>&1
+    [[ "$(agent_kind)" == "hermes" ]] && hermes_configure
+    return 0
+}
+
+hermes_cli() {
+    # Hermes' own command inside its container, as its (your) user.
+    docker exec -u hermes ai-agent hermes "$@"
+}
+
+hermes_configure() {
+
+    # Hermes keeps its settings in /opt/data (config.yaml and .env): set
+    # through its own command, so its format stays its own. Then restart.
+    local i env="$DATA_DIR/agent/.env" base key
+    for i in $(seq 1 30); do
+        hermes_cli config get model.default >/dev/null 2>&1 && break
+        sleep 2
+    done
+
+    if [[ "$(server_kind)" == "ollama" ]]; then
+        base="$OLLAMA_URL/v1"
+        key="ollama"
+    else
+        base="$(server_openai_url)"
+        key="$(server_api_key)"
+    fi
+
+    hermes_cli config set model.provider custom >/dev/null 2>&1
+    hermes_cli config set model.base_url "$base" >/dev/null 2>&1
+    hermes_cli config set model.api_key "$key" >/dev/null 2>&1
+    hermes_cli config set model.default "$(agent_model)" >/dev/null 2>&1
+    hermes_cli config set model.context_length "$(agent_context)" >/dev/null 2>&1
+    [[ "$(server_kind)" == "ollama" ]] &&
+        hermes_cli config set model.ollama_num_ctx "$(agent_context)" >/dev/null 2>&1
+    hermes_cli config set terminal.cwd /opt/data/workspace >/dev/null 2>&1
+    hermes_cli config set mcp_servers.websearch.url "http://127.0.0.1:$MCP_SEARXNG_PORT/mcp" >/dev/null 2>&1
+    hermes_cli config set platforms.whatsapp.extra.bridge_port "$HERMES_WA_PORT" >/dev/null 2>&1
+
+    # Messaging (its .env, yours only).
+    [[ -f "$env" ]] || { : > "$env"; }
+    chmod 600 "$env"
+    if [[ -n "$(get_setting TELEGRAM_TOKEN)" ]]; then
+        env_set "$env" TELEGRAM_BOT_TOKEN "$(get_setting TELEGRAM_TOKEN)"
+        env_set "$env" TELEGRAM_ALLOWED_USERS "$(get_setting TELEGRAM_USER_ID)"
+    fi
+    if [[ -n "$(get_setting WHATSAPP_NUMBER)" ]]; then
+        env_set "$env" WHATSAPP_ENABLED true
+        env_set "$env" WHATSAPP_ALLOWED_USERS "$(get_setting WHATSAPP_NUMBER)"
+        env_set "$env" WHATSAPP_MODE "$( [[ "$(get_setting WHATSAPP_OWN)" == "1" ]] && echo self-chat || echo bot)"
+    fi
+
+    docker restart ai-agent >/dev/null 2>&1
 }
 
 install_agent() {
@@ -4422,10 +4515,12 @@ install_agent() {
     fi
 
     local choice p
-    echo "Which agent? You'll chat with it on Telegram."
+    echo "Which agent? You'll chat with it on Telegram or WhatsApp."
     echo
-    echo "  1  ZeroClaw   light (Rust), works with every server (recommended)"
-    echo "  2  OpenClaw   the most complete; heavier, best with Ollama"
+    echo "  1  ZeroClaw   light (Rust), works with every server; Telegram (recommended)"
+    echo "  2  OpenClaw   very complete; heavier, best with Ollama; Telegram, WhatsApp"
+    echo "  3  Hermes     learns skills and remembers; needs a 64K context (slow on"
+    echo "                CPU, much more RAM); Telegram, WhatsApp"
     echo
     echo "  0  Back"
     echo
@@ -4433,9 +4528,16 @@ install_agent() {
     case "${choice:-1}" in
         1) choice=zeroclaw ;;
         2) choice=openclaw ;;
+        3) choice=hermes ;;
         0) return 0 ;;
         *) error "Invalid selection."; return 1 ;;
     esac
+
+    if [[ "$choice" == "hermes" ]]; then
+        warning "Hermes needs a context of 64K tokens with local models: the model"
+        warning "takes several GB more of RAM and each answer can take minutes on CPU."
+        confirm "Install it anyway?" || return 0
+    fi
 
     if [[ "$choice" == "openclaw" && "$(server_kind)" != "ollama" ]]; then
         warning "OpenClaw uses tools most reliably through Ollama's own API;"
@@ -4447,7 +4549,7 @@ install_agent() {
     # are ours, already running for the chat's web search.
     local ours
     ours="$(docker ps --format '{{.Names}}' 2>/dev/null)"
-    for p in "$( [[ "$choice" == "openclaw" ]] && echo "$OPENCLAW_PORT" || echo "$ZEROCLAW_PORT")" \
+    for p in "$(agent_port_for "$choice")" \
              "$SEARXNG_PORT:ai-searxng" "$MCP_SEARXNG_PORT:ai-mcp-searxng"; do
         [[ "$p" == *:* ]] && grep -qx "${p#*:}" <<< "$ours" && continue
         if port_in_use "${p%%:*}"; then
@@ -4460,14 +4562,17 @@ install_agent() {
     info "Installing $(agent_label) (downloads its image the first time)..."
     write_interface_files "$(default_model)"
     if ! compose pull agent searxng >/dev/null 2>&1 || ! compose up -d --remove-orphans >/dev/null 2>&1; then
-        error "Could not start $(agent_label): check Agents > Logs."
+        error "Could not start $(agent_label): check Agents > Agent logs."
         return 1
     fi
+    [[ "$choice" == "hermes" ]] && { info "Configuring Hermes..."; hermes_configure; }
 
     success "$(agent_label) running with $(agent_model) (only on this machine)."
     echo
     echo "Best with models that use tools well: gpt-oss 20B or Qwen3.6 35B-A3B."
-    if (( $(context_length) < 16384 )); then
+    if [[ "$choice" == "hermes" ]]; then
+        info "Hermes asks the server for a 64K context: more RAM than the chat."
+    elif (( $(context_length) < 16384 )); then
         warning "Agents need a longer context than the chat: set Models > Context size"
         warning "to 16K or more (it takes more RAM)."
     fi
@@ -4476,7 +4581,7 @@ install_agent() {
         echo
         telegram_setup
     else
-        info "Later: Agents > Telegram."
+        info "Later: Agents > Telegram$( [[ "$choice" != "zeroclaw" ]] && echo " or WhatsApp")."
     fi
 }
 
@@ -4486,7 +4591,7 @@ remove_agent() {
     label="$(agent_label)"
     save_setting AGENT ""
     agent_apply
-    docker rmi "$ZEROCLAW_IMAGE" "$OPENCLAW_IMAGE" >/dev/null 2>&1
+    docker rmi "$ZEROCLAW_IMAGE" "$OPENCLAW_IMAGE" "$HERMES_IMAGE" >/dev/null 2>&1
     rm -f "$APP_DIR/agent.env"
     success "$label removed."
 
@@ -4514,6 +4619,25 @@ telegram_setup() {
     elif [[ -z "$(get_setting TELEGRAM_TOKEN)" ]]; then
         error "No token."
         return 1
+    fi
+
+    if [[ "$(agent_kind)" == "hermes" ]]; then
+        # Hermes answers only the user IDs it's given.
+        local uid_tg
+        echo "3. Your Telegram user ID: send any message to @userinfobot and it"
+        echo "   replies with it (a number)."
+        echo
+        read -r -p "User ID [$(get_setting TELEGRAM_USER_ID)]: " uid_tg || return 1
+        uid_tg="${uid_tg:-$(get_setting TELEGRAM_USER_ID)}"
+        if [[ ! "$uid_tg" =~ ^[0-9]+$ ]]; then
+            error "A Telegram user ID is a number."
+            return 1
+        fi
+        save_setting TELEGRAM_USER_ID "$uid_tg"
+        info "Restarting Hermes with the bot..."
+        agent_apply
+        success "Done: write to your bot in Telegram. Only your account can use it."
+        return 0
     fi
 
     info "Restarting $(agent_label) with the bot..."
@@ -4553,6 +4677,61 @@ telegram_setup() {
     fi
 }
 
+whatsapp_setup() {
+
+    [[ -n "$(agent_kind)" ]] || { error "Install an agent first (Agents > Personal agent)."; return 1; }
+    if [[ "$(agent_kind)" == "zeroclaw" ]]; then
+        error "ZeroClaw's image has no WhatsApp (it needs a special build): use"
+        error "Telegram, or OpenClaw or Hermes for WhatsApp."
+        return 1
+    fi
+
+    local num own
+    warning "WhatsApp has no official way for personal bots: this links the bot as"
+    warning "a WhatsApp Web device, which WhatsApp may restrict. Best on a separate"
+    warning "number (a second SIM or eSIM), only to chat with yourself."
+    echo
+    confirm "Continue?" || return 0
+    echo
+    if confirm_yes "Does the bot have its own WhatsApp number (recommended)?"; then
+        own=0
+    else
+        own=1
+        info "Then you talk to it in your chat with yourself (\"Message yourself\")."
+    fi
+    echo
+    echo "Your own phone number, the one that will talk to the bot, with the"
+    echo "country code (e.g. +34600111222):"
+    read -r -p "Number: " num || return 1
+    num="${num// /}"
+    if [[ ! "$num" =~ ^\+?[0-9]{8,15}$ ]]; then
+        error "Invalid number."
+        return 1
+    fi
+    [[ "$num" == +* ]] || num="+$num"
+    [[ "$(agent_kind)" == "hermes" ]] && num="${num#+}"
+
+    save_setting WHATSAPP_NUMBER "$num"
+    save_setting WHATSAPP_OWN "$own"
+    info "Applying..."
+    agent_apply
+    sleep 5
+
+    echo
+    echo "Now link it: a QR code appears below. On the bot's phone: WhatsApp >"
+    echo "Settings > Linked devices > Link a device, and scan it."
+    echo
+    pause
+    if [[ "$(agent_kind)" == "openclaw" ]]; then
+        docker exec -it ai-agent node dist/index.js channels login --channel whatsapp
+    else
+        docker exec -it -u hermes ai-agent hermes whatsapp
+        docker restart ai-agent >/dev/null 2>&1
+    fi
+    echo
+    info "If it linked, send a message to the bot (only $num can use it)."
+}
+
 choose_agent_model() {
 
     [[ -n "$(agent_kind)" ]] || { error "Install an agent first (Agents > Personal agent)."; return 1; }
@@ -4583,8 +4762,10 @@ choose_agent_model() {
 }
 
 agent_status() {
-    local tg="Telegram not connected"
-    [[ -n "$(get_setting TELEGRAM_TOKEN)" ]] && tg="Telegram bot set"
+    local tg="no Telegram/WhatsApp yet" ch=()
+    [[ -n "$(get_setting TELEGRAM_TOKEN)" ]] && ch+=("Telegram")
+    [[ -n "$(get_setting WHATSAPP_NUMBER)" && "$(agent_kind)" != "zeroclaw" ]] && ch+=("WhatsApp")
+    [[ "${#ch[@]}" -gt 0 ]] && tg="$(IFS=+; echo "${ch[*]}")"
     if [[ -z "$(agent_kind)" ]]; then
         echo -e "Agent       ${DIM}○ none${RESET}"
     elif [[ "$(agent_state)" == "running" ]]; then
@@ -4631,8 +4812,9 @@ agents_menu() {
         echo
         echo "  2  Personal agent (install/remove)"
         echo "  3  Telegram"
-        echo "  4  Agent model"
-        echo "  5  Agent logs"
+        echo "  4  WhatsApp"
+        echo "  5  Agent model"
+        echo "  6  Agent logs"
         echo
         echo "  0  Back"
         echo
@@ -4643,8 +4825,9 @@ agents_menu() {
             1) header "Web search"; toggle_web_search; pause ;;
             2) header "Personal agent"; install_agent; pause ;;
             3) header "Telegram"; telegram_setup; pause ;;
-            4) header "Agent model"; choose_agent_model; pause ;;
-            5) header "Agent logs"; agent_logs; pause ;;
+            4) header "WhatsApp"; whatsapp_setup; pause ;;
+            5) header "Agent model"; choose_agent_model; pause ;;
+            6) header "Agent logs"; agent_logs; pause ;;
             0) return ;;
             *) invalid_selection ;;
         esac
@@ -4653,12 +4836,13 @@ agents_menu() {
 }
 
 agents_usage() {
-    echo "Usage: $(basename "$0") agents [websearch|agent|telegram|model|logs|status]"
+    echo "Usage: $(basename "$0") agents [websearch|agent|telegram|whatsapp|model|logs|status]"
     echo
     echo "  (no argument)  interactive menu"
     echo "  websearch      private web search in the chat on/off (SearXNG)"
-    echo "  agent          personal agent (ZeroClaw or OpenClaw) install/remove"
+    echo "  agent          personal agent (ZeroClaw, OpenClaw or Hermes) install/remove"
     echo "  telegram       connect the agent's Telegram bot and your account"
+    echo "  whatsapp       link the agent to WhatsApp (OpenClaw, Hermes)"
     echo "  model          the agent's model"
     echo "  logs           the agent's last log lines"
     echo "  status         web search and agent status"
@@ -4671,6 +4855,7 @@ agents_dispatch() {
         websearch) toggle_web_search ;;
         agent)     install_agent ;;
         telegram)  telegram_setup ;;
+        whatsapp)  whatsapp_setup ;;
         model)     choose_agent_model ;;
         logs)      agent_logs ;;
         status)    agents_status; agent_status ;;
@@ -5674,7 +5859,7 @@ top_usage() {
     echo "  server  [args...]   start/stop/restart, status, logs"
     echo "  models  [args...]   download, remove, test models; memory, CPU, GPU"
     echo "  network [args...]   home network and Tailscale access, sign-ups"
-    echo "  agents  [args...]   web search and a personal agent on Telegram"
+    echo "  agents  [args...]   web search and a personal agent (Telegram, WhatsApp)"
     echo "  setup   [args...]   install, update, uninstall"
     echo
     echo "Run '$(basename "$0") <section> --help' for that section's own commands."

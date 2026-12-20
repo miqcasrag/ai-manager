@@ -87,15 +87,19 @@ that only this machine can reach:
 - **Open WebUI** — the Web Search toggle in each chat (3 results, no
   embedding step, quicker on CPU).
 
-**Personal agent** (optional): [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw)
-(light, works with every server) or [OpenClaw](https://github.com/openclaw/openclaw)
-(the most complete, best with Ollama), in its own container. You chat
-with it on Telegram: create a bot with @BotFather, paste its token and
-pair your account (only your account can use it). It uses this
+**Personal agent** (optional), in its own container:
+[ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) (light, works with
+every server), [OpenClaw](https://github.com/openclaw/openclaw) (very
+complete, best with Ollama) or
+[Hermes](https://github.com/NousResearch/hermes-agent) (learns skills
+and remembers; needs a 64K context, slow on CPU). You chat with it on
+Telegram (create a bot with @BotFather, paste its token and pair your
+account) or, with OpenClaw and Hermes, on WhatsApp (linked as a
+WhatsApp Web device by scanning a QR code: unofficial, best on a
+separate number). Only your account can use it. It uses this
 machine's server and the private SearXNG, runs as your user with no new
-privileges, keeps its memory and files in `ai/data/agent`, and asks on
-Telegram before risky actions. Nothing is opened to the internet: it
-connects out to Telegram.
+privileges, keeps its memory and files in `ai/data/agent`. Nothing is
+opened to the internet: it connects out to Telegram or WhatsApp.
 
 Works best with models that use tools well (gpt-oss 20B, Qwen3.6
 35B-A3B) and a context of 16K or more; KoboldCpp's tool use is limited.
