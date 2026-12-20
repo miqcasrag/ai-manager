@@ -86,6 +86,13 @@ LC_PORT_DEFAULT=3080
 LC_MONGO_PORT=27018
 LC_MEILI_PORT=7701
 
+# Web search for agents (optional): SearXNG and, for LibreChat, its MCP
+# server. Published on 127.0.0.1 only.
+SEARXNG_PORT=8888
+SEARXNG_IMAGE="docker.io/searxng/searxng:latest"
+MCP_SEARXNG_PORT=8889
+MCP_SEARXNG_IMAGE="docker.io/isokoliuk/mcp-searxng:latest"
+
 # The chat page and its databases: always Low (they use little CPU,
 # and other services come first).
 CLIENT_CPU_SHARES=512
@@ -2770,6 +2777,7 @@ DEFAULT_MODELS=$model
 ANONYMIZED_TELEMETRY=false
 SCARF_NO_ANALYTICS=true
 DO_NOT_TRACK=true
+$(websearch_openwebui_env)
 EOF
     chmod 600 "$APP_DIR/open-webui.env"
 
@@ -2793,6 +2801,7 @@ $(server_service_yaml)
     volumes:
       - ./data/open-webui:/app/backend/data$z
     restart: unless-stopped
+$(websearch_services_yaml)
 EOF
 }
 
@@ -2906,6 +2915,7 @@ endpoints:
       titleModel: "current_model"
       summarize: false
       modelDisplayLabel: "$(server_label)"
+$(websearch_librechat_yaml)
 EOF
 
     ensure_app_dir
@@ -2963,6 +2973,7 @@ $(server_service_yaml)
     volumes:
       - ./data/librechat/meili:/meili_data$z
     restart: unless-stopped
+$(websearch_services_yaml)
 EOF
 }
 
@@ -3901,6 +3912,269 @@ network_dispatch() {
             error "Unknown command: $1"
             echo
             network_usage
+            exit 1
+            ;;
+    esac
+}
+
+# ============================================================
+# SECTION: agents
+# ============================================================
+
+# ------------------------------------------------------------
+# Web search for agents: a private SearXNG (metasearch: asks Google,
+# Bing, DuckDuckGo... without tracking) on 127.0.0.1. LibreChat reaches
+# it through an MCP server (tools "search the web" and "read a page",
+# all local); Open WebUI asks SearXNG directly. Off by default.
+# ------------------------------------------------------------
+
+websearch_enabled() {
+    [[ "$(get_setting WEB_SEARCH)" == "1" && "$(client_kind)" != "builtin" ]]
+}
+
+websearch_url() {
+    echo "http://127.0.0.1:$SEARXNG_PORT"
+}
+
+write_searxng_settings() {
+
+    # Its settings: SearXNG's defaults plus JSON answers (the chat apps
+    # need them), no rate limiter (only this machine uses it) and a
+    # secret key of its own. Kept once written.
+    local dir="$DATA_DIR/searxng" key
+    mkdir -p "$dir"
+    [[ -f "$dir/settings.yml" ]] && return 0
+
+    key="$(random_hex 32)"
+    cat > "$dir/settings.yml" <<YAML
+# Written by ai-manager.sh once; yours to edit.
+use_default_settings: true
+
+server:
+  secret_key: "$key"
+  limiter: false
+  image_proxy: false
+  public_instance: false
+
+search:
+  formats:
+    - html
+    - json
+YAML
+    chmod 644 "$dir/settings.yml"
+}
+
+websearch_services_yaml() {
+
+    # SearXNG (+ the MCP server for LibreChat) in their own network,
+    # published on 127.0.0.1 only, Low CPU priority. Its settings file
+    # is mounted read-only (it stays yours, not the container's).
+    websearch_enabled || return 0
+    local z
+    z="$(volume_label)"
+    write_searxng_settings
+
+    cat <<YAML
+
+  searxng:
+    image: $SEARXNG_IMAGE
+    container_name: ai-searxng
+    ports:
+      - "127.0.0.1:$SEARXNG_PORT:8080"
+    cpu_shares: $CLIENT_CPU_SHARES
+    environment:
+      - SEARXNG_BASE_URL=$(websearch_url)/
+      - FORCE_OWNERSHIP=false
+    volumes:
+      - ./data/searxng/settings.yml:/etc/searxng/settings.yml:ro$( [[ -n "$z" ]] && echo ",z")
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    restart: unless-stopped
+YAML
+
+    [[ "$(client_kind)" == "librechat" ]] || return 0
+
+    cat <<YAML
+
+  mcp-searxng:
+    image: $MCP_SEARXNG_IMAGE
+    container_name: ai-mcp-searxng
+    ports:
+      - "127.0.0.1:$MCP_SEARXNG_PORT:3000"
+    cpu_shares: $CLIENT_CPU_SHARES
+    depends_on:
+      - searxng
+    environment:
+      - SEARXNG_URL=http://searxng:8080
+      - MCP_HTTP_PORT=3000
+      - MCP_HTTP_HOST=0.0.0.0
+    restart: unless-stopped
+YAML
+}
+
+websearch_librechat_yaml() {
+    # LibreChat's MCP server entry (agents and the chat's tool menu).
+    websearch_enabled || return 0
+    cat <<YAML
+
+mcpSettings:
+  allowedAddresses:
+    - "127.0.0.1:$MCP_SEARXNG_PORT"
+
+mcpServers:
+  web-search:
+    type: streamable-http
+    title: "Web search"
+    description: "Searches the web with a private SearXNG and reads pages"
+    url: "http://127.0.0.1:$MCP_SEARXNG_PORT/mcp"
+    timeout: 60000
+    chatMenu: true
+YAML
+}
+
+websearch_openwebui_env() {
+    # 3 results, no embedding step (quicker on CPU).
+    websearch_enabled || return 0
+    cat <<ENV
+ENABLE_WEB_SEARCH=true
+WEB_SEARCH_ENGINE=searxng
+SEARXNG_QUERY_URL=$(websearch_url)/search?q=<query>
+WEB_SEARCH_RESULT_COUNT=3
+BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL=true
+ENV
+}
+
+websearch_state() {
+    docker inspect -f '{{.State.Status}}' ai-searxng 2>/dev/null
+}
+
+toggle_web_search() {
+
+    is_installed || { error "Not installed. Run Setup > Install."; return 1; }
+    check_docker || return 1
+
+    if [[ "$(client_kind)" == "builtin" ]]; then
+        error "Agents and web search need LibreChat or Open WebUI as the interface."
+        return 1
+    fi
+
+    local p
+    if websearch_enabled; then
+        save_setting WEB_SEARCH 0
+        info "Turning web search off..."
+    else
+        for p in "$SEARXNG_PORT" "$MCP_SEARXNG_PORT"; do
+            if port_in_use "$p"; then
+                error "Port $p is in use by another program: web search needs it."
+                return 1
+            fi
+        done
+        save_setting WEB_SEARCH 1
+        info "Turning web search on (downloads SearXNG the first time)..."
+    fi
+
+    write_interface_files "$(default_model)"
+    if ! compose up -d --remove-orphans >/dev/null 2>&1; then
+        error "Could not apply the change: check Server > Logs."
+        return 1
+    fi
+    [[ "$(client_kind)" == "librechat" ]] && compose restart librechat >/dev/null 2>&1
+
+    if ! websearch_enabled; then
+        docker rmi "$SEARXNG_IMAGE" "$MCP_SEARXNG_IMAGE" >/dev/null 2>&1
+        success "Web search off."
+        return 0
+    fi
+
+    success "Web search on (private SearXNG, only on this machine)."
+    echo
+    if [[ "$(client_kind)" == "librechat" ]]; then
+        echo "In LibreChat:"
+        echo "  - Chat: pick \"Web search\" in the tools (MCP) menu under the message box."
+        echo "  - Agents: side panel > Agents > create one, choose $(server_label) and a"
+        echo "    model, and add the \"Web search\" MCP tools."
+    else
+        echo "In Open WebUI: turn on \"Web Search\" under the + button of each chat."
+        if [[ -f "$DATA_DIR/open-webui/webui.db" ]]; then
+            echo
+            warning "Open WebUI keeps the settings it started with. If the toggle doesn't"
+            warning "appear: Admin Panel > Settings > Web Search > on, engine \"searxng\","
+            warning "Query URL $(websearch_url)/search?q=<query>"
+        fi
+    fi
+    echo
+    echo "Best with models that use tools well: gpt-oss 20B or Qwen3.6 35B-A3B."
+    [[ "$(server_kind)" == "koboldcpp" ]] &&
+        warning "KoboldCpp's tool use is limited: agents may not call the tools."
+    return 0
+}
+
+agents_status() {
+    if [[ "$(client_kind)" == "builtin" ]]; then
+        echo -e "Web search  ${DIM}○ needs LibreChat or Open WebUI${RESET}"
+    elif ! websearch_enabled; then
+        echo -e "Web search  ${DIM}○ off${RESET}"
+    elif [[ "$(websearch_state)" == "running" ]]; then
+        echo -e "Web search  ${GREEN}● ON${RESET}  private SearXNG"
+    else
+        echo -e "Web search  ${RED}● OFFLINE${RESET}  SearXNG isn't running"
+    fi
+}
+
+agents_menu() {
+
+    local choice
+
+    while true; do
+
+        header "Agents"
+
+        agents_status
+        echo
+        echo -e "${DIM}Agents are AIs with tools: they decide when to search the web, read"
+        echo -e "a page and answer with what they found. LibreChat: side panel >"
+        echo -e "Agents. Open WebUI: Web Search in each chat.${RESET}"
+
+        echo
+        echo "  1  Web search (on/off)"
+        echo
+        echo "  0  Back"
+        echo
+
+        read -r -p "Select: " choice || exit 0
+
+        case "$choice" in
+            1) header "Web search"; toggle_web_search; pause ;;
+            0) return ;;
+            *) invalid_selection ;;
+        esac
+
+    done
+}
+
+agents_usage() {
+    echo "Usage: $(basename "$0") agents [websearch|status]"
+    echo
+    echo "  (no argument)  interactive menu"
+    echo "  websearch      private web search for agents on/off (SearXNG)"
+    echo "  status         whether web search is on"
+}
+
+agents_dispatch() {
+
+    case "${1:-menu}" in
+        menu)      agents_menu ;;
+        websearch) toggle_web_search ;;
+        status)    agents_status ;;
+        -h|--help|help) agents_usage ;;
+        *)
+            error "Unknown command: $1"
+            echo
+            agents_usage
             exit 1
             ;;
     esac
@@ -4856,8 +5130,9 @@ top_menu() {
         echo "  1  Server"
         echo "  2  Models"
         echo "  3  Network"
+        echo "  4  Agents"
         echo
-        echo "  4  Setup"
+        echo "  5  Setup"
         echo
         echo "  0  Exit"
         echo
@@ -4872,7 +5147,8 @@ top_menu() {
             1) server_menu ;;
             2) models_menu ;;
             3) network_menu ;;
-            4)
+            4) agents_menu ;;
+            5)
                 setup_menu
                 update_check_refresh
                 ;;
@@ -4887,13 +5163,14 @@ top_menu() {
 }
 
 top_usage() {
-    echo "Usage: $(basename "$0") [server|models|network|setup] [args...]"
+    echo "Usage: $(basename "$0") [server|models|network|agents|setup] [args...]"
     echo
     echo "  (no argument)  interactive top-level menu"
     echo
     echo "  server  [args...]   start/stop/restart, status, logs"
     echo "  models  [args...]   download, remove, test models; memory, CPU, GPU"
     echo "  network [args...]   home network and Tailscale access, sign-ups"
+    echo "  agents  [args...]   web search for agents"
     echo "  setup   [args...]   install, update, uninstall"
     echo
     echo "Run '$(basename "$0") <section> --help' for that section's own commands."
@@ -4909,6 +5186,7 @@ case "${1:-}" in
     server)    shift; server_dispatch "$@" ;;
     models)    shift; models_dispatch "$@" ;;
     network)   shift; network_dispatch "$@" ;;
+    agents)    shift; agents_dispatch "$@" ;;
     setup)     shift; setup_dispatch "$@" ;;
     -h|--help|help) top_usage ;;
     *)

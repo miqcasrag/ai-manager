@@ -39,6 +39,7 @@ Then go to **Setup > Install** and choose the server and the client.
 ./ai-manager.sh server       # start/stop, status, logs
 ./ai-manager.sh models       # download, remove, test models
 ./ai-manager.sh network      # home network and Tailscale access
+./ai-manager.sh agents       # web search for agents
 ./ai-manager.sh setup        # install, update, uninstall
 ```
 
@@ -74,7 +75,22 @@ Home network access can be turned off to keep it Tailscale-only. HTTP by
 default or HTTPS (by name, lets the phone install it as an app). Also
 opens or closes LibreChat sign-ups: close them once your account exists.
 
-### 4. Setup
+### 4. Agents
+Agents are AIs with tools: they decide when to search the web, read a
+page and answer with what they found. Web search (optional, off by
+default) adds a private [SearXNG](https://github.com/searxng/searxng)
+that only this machine can reach:
+- **LibreChat** — through an MCP server
+  ([mcp-searxng](https://github.com/ihor-sokoliuk/mcp-searxng)) with
+  two tools, search the web and read a page, for chats and for agents
+  (side panel > Agents).
+- **Open WebUI** — the Web Search toggle in each chat (3 results, no
+  embedding step, quicker on CPU).
+
+Works best with models that use tools well (gpt-oss 20B, Qwen3.6
+35B-A3B); KoboldCpp's tool use is limited.
+
+### 5. Setup
 - **Install** — Docker, the server and client you choose, a first model
   and access from other devices.
 - **Update** — the script itself (from this repository), then the
