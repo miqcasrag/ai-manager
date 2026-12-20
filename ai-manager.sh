@@ -93,6 +93,13 @@ SEARXNG_IMAGE="docker.io/searxng/searxng:latest"
 MCP_SEARXNG_PORT=8889
 MCP_SEARXNG_IMAGE="docker.io/isokoliuk/mcp-searxng:latest"
 
+# Personal agent (optional), reached on Telegram; its own gateway on
+# 127.0.0.1 only.
+ZEROCLAW_PORT=42617
+ZEROCLAW_IMAGE="ghcr.io/zeroclaw-labs/zeroclaw:latest"
+OPENCLAW_PORT=18789
+OPENCLAW_IMAGE="ghcr.io/openclaw/openclaw:latest"
+
 # The chat page and its databases: always Low (they use little CPU,
 # and other services come first).
 CLIENT_CPU_SHARES=512
@@ -2729,6 +2736,8 @@ name: ai
 
 services:
 $(server_service_yaml)
+$(websearch_services_yaml)
+$(agent_service_yaml)
 EOF
 }
 
@@ -2802,6 +2811,7 @@ $(server_service_yaml)
       - ./data/open-webui:/app/backend/data$z
     restart: unless-stopped
 $(websearch_services_yaml)
+$(agent_service_yaml)
 EOF
 }
 
@@ -2974,6 +2984,7 @@ $(server_service_yaml)
       - ./data/librechat/meili:/meili_data$z
     restart: unless-stopped
 $(websearch_services_yaml)
+$(agent_service_yaml)
 EOF
 }
 
@@ -3966,10 +3977,11 @@ YAML
 
 websearch_services_yaml() {
 
-    # SearXNG (+ the MCP server for LibreChat) in their own network,
-    # published on 127.0.0.1 only, Low CPU priority. Its settings file
-    # is mounted read-only (it stays yours, not the container's).
-    websearch_enabled || return 0
+    # SearXNG (+ the MCP server for LibreChat and OpenClaw) in their own
+    # network, published on 127.0.0.1 only, Low CPU priority. Its
+    # settings file is mounted read-only (it stays yours, not the
+    # container's).
+    searxng_needed || return 0
     local z
     z="$(volume_label)"
     write_searxng_settings
@@ -3996,7 +4008,7 @@ websearch_services_yaml() {
     restart: unless-stopped
 YAML
 
-    [[ "$(client_kind)" == "librechat" ]] || return 0
+    mcp_needed || return 0
 
     cat <<YAML
 
@@ -4085,8 +4097,9 @@ toggle_web_search() {
     [[ "$(client_kind)" == "librechat" ]] && compose restart librechat >/dev/null 2>&1
 
     if ! websearch_enabled; then
-        docker rmi "$SEARXNG_IMAGE" "$MCP_SEARXNG_IMAGE" >/dev/null 2>&1
-        success "Web search off."
+        searxng_needed || docker rmi "$SEARXNG_IMAGE" >/dev/null 2>&1
+        mcp_needed || docker rmi "$MCP_SEARXNG_IMAGE" >/dev/null 2>&1
+        success "Web search off$( searxng_needed && echo " in the chat (the agent keeps it)")."
         return 0
     fi
 
@@ -4113,6 +4126,479 @@ toggle_web_search() {
     return 0
 }
 
+# ------------------------------------------------------------
+# Personal agent (optional): ZeroClaw or OpenClaw in its own container,
+# talking to this machine's server and searching with the private
+# SearXNG. You chat with it on Telegram (it connects out to Telegram:
+# no port is opened). It runs as your user, sees only ./data/agent,
+# and asks on Telegram before risky actions.
+# ------------------------------------------------------------
+
+agent_kind() {
+    # "" (none) | zeroclaw | openclaw
+    get_setting AGENT
+}
+
+agent_label() {
+    case "$(agent_kind)" in
+        zeroclaw) echo "ZeroClaw" ;;
+        openclaw) echo "OpenClaw" ;;
+        *)        echo "none" ;;
+    esac
+}
+
+agent_port() {
+    [[ "$(agent_kind)" == "openclaw" ]] && echo "$OPENCLAW_PORT" || echo "$ZEROCLAW_PORT"
+}
+
+agent_image() {
+    [[ "$(agent_kind)" == "openclaw" ]] && echo "$OPENCLAW_IMAGE" || echo "$ZEROCLAW_IMAGE"
+}
+
+agent_model() {
+    # The chat's default model unless one was chosen for the agent (one
+    # model in RAM for both).
+    get_setting AGENT_MODEL "$(default_model)"
+}
+
+agent_context() {
+    # Agents send long instructions and tool lists: at least 16K.
+    local ctx
+    ctx="$(context_length)"
+    (( ctx < 16384 )) && ctx=16384
+    echo "$ctx"
+}
+
+agent_state() {
+    docker inspect -f '{{.State.Status}}' ai-agent 2>/dev/null
+}
+
+searxng_needed() {
+    websearch_enabled || [[ -n "$(agent_kind)" ]]
+}
+
+mcp_needed() {
+    # The MCP server: LibreChat's web search, and OpenClaw's.
+    { websearch_enabled && [[ "$(client_kind)" == "librechat" ]]; } ||
+        [[ "$(agent_kind)" == "openclaw" ]]
+}
+
+write_agent_env() {
+
+    # Secrets for the agent container (mode 600): server key, Telegram
+    # bot token, OpenClaw's gateway token.
+    local env="$APP_DIR/agent.env" token key
+    token="$(get_setting TELEGRAM_TOKEN)"
+    key="$(server_api_key)"
+
+    : > "$env"
+    chmod 600 "$env"
+
+    if [[ "$(agent_kind)" == "zeroclaw" ]]; then
+        {
+            echo "SEARXNG_INSTANCE_URL=$(websearch_url)"
+            [[ "$(server_kind)" != "ollama" ]] &&
+                echo "ZEROCLAW_providers__models__$(zeroclaw_slot)__home__api_key=$key"
+            if [[ -n "$token" ]]; then
+                echo "ZEROCLAW_channels__telegram__home__bot_token=$token"
+                echo "ZEROCLAW_channels__telegram__home__enabled=true"
+            fi
+        } >> "$env"
+    else
+        local gw
+        gw="$(get_setting OPENCLAW_GATEWAY_TOKEN)"
+        if [[ -z "$gw" ]]; then
+            gw="$(random_hex 32)"
+            save_setting OPENCLAW_GATEWAY_TOKEN "$gw"
+        fi
+        {
+            echo "OPENCLAW_GATEWAY_TOKEN=$gw"
+            echo "OLLAMA_API_KEY=ollama-local"
+            [[ -n "$token" ]] && echo "TELEGRAM_BOT_TOKEN=$token"
+        } >> "$env"
+    fi
+}
+
+zeroclaw_slot() {
+    # ZeroClaw's provider family for this server.
+    case "$(server_kind)" in
+        ollama)   echo "ollama" ;;
+        llamacpp) echo "llamacpp" ;;
+        *)        echo "custom" ;;
+    esac
+}
+
+zeroclaw_server_uri() {
+    [[ "$(server_kind)" == "ollama" ]] && echo "$OLLAMA_URL" || echo "$(server_openai_url)"
+}
+
+write_zeroclaw_config() {
+
+    # Written once: ZeroClaw adds your Telegram pairing to it. What
+    # changes later (server, model, keys) goes in as environment
+    # overrides, which win at startup.
+    local dir="$DATA_DIR/agent/.zeroclaw"
+    mkdir -p "$dir" "$DATA_DIR/agent/data" "$DATA_DIR/agent/workspace"
+    [[ -f "$dir/config.toml" ]] && return 0
+
+    cat > "$dir/config.toml" <<TOML
+schema_version = 4
+# Written by ai-manager.sh once. The server, model and keys come from
+# ai/agent.env and ai/docker-compose.yml (environment overrides).
+
+[gateway]
+host = "127.0.0.1"
+port = $ZEROCLAW_PORT
+require_pairing = true
+
+[providers.models.ollama.home]
+uri = "$OLLAMA_URL"
+model = "$(agent_model)"
+timeout_secs = 900
+
+[providers.models.llamacpp.home]
+uri = "http://127.0.0.1:$LLAMACPP_PORT/v1"
+model = "$(agent_model)"
+timeout_secs = 900
+
+[providers.models.custom.home]
+uri = "$(server_openai_url)"
+model = "$(agent_model)"
+native_tools = true
+timeout_secs = 900
+
+[web_search]
+enabled = true
+search_provider = "searxng"
+searxng_instance_url = "$(websearch_url)"
+
+[channels.telegram.home]
+enabled = false
+
+[agents.main]
+model_provider = "$(zeroclaw_slot).home"
+risk_profile = "main"
+runtime_profile = "main"
+channels = ["telegram.home"]
+
+[runtime_profiles.main]
+
+# Supervised: these run on their own; anything else asks on Telegram;
+# risky commands and files outside its workspace are blocked.
+[risk_profiles.main]
+level = "supervised"
+workspace_only = true
+auto_approve = ["file_read", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "weather"]
+TOML
+    chmod 600 "$dir/config.toml"
+}
+
+write_openclaw_config() {
+
+    # Regenerated on every change (its Telegram pairings live in its
+    # own store, not here).
+    local dir="$DATA_DIR/agent/.openclaw" model ctx provider
+    mkdir -p "$dir" "$DATA_DIR/agent/workspace"
+    model="$(agent_model)"
+    ctx="$(agent_context)"
+
+    if [[ "$(server_kind)" == "ollama" ]]; then
+        provider="$(jq -n --arg url "$OLLAMA_URL" --arg m "$model" --argjson ctx "$ctx" '{
+            ollama: { baseUrl: $url, apiKey: "ollama-local", api: "ollama", timeoutSeconds: 900,
+                      models: [ { id: $m, name: $m, input: ["text"], contextTokens: $ctx,
+                                  params: { num_ctx: $ctx } } ] } }')"
+        model="ollama/$model"
+    else
+        provider="$(jq -n --arg url "$(server_openai_url)" --arg key "$(server_api_key)" \
+                          --arg m "$model" --argjson ctx "$ctx" '{
+            local: { baseUrl: $url, apiKey: $key, api: "openai-completions", timeoutSeconds: 900,
+                     models: [ { id: $m, name: $m, input: ["text"], contextWindow: $ctx } ] } }')"
+        model="local/$model"
+    fi
+
+    jq -n --argjson providers "$provider" --arg model "$model" \
+          --argjson port "$OPENCLAW_PORT" \
+          --arg mcp "http://127.0.0.1:$MCP_SEARXNG_PORT/mcp" \
+          --argjson tg "$( [[ -n "$(get_setting TELEGRAM_TOKEN)" ]] && echo true || echo false)" '{
+        gateway: { mode: "local", bind: "loopback", port: $port, auth: { mode: "token" } },
+        models: { mode: "merge", providers: $providers },
+        agents: { defaults: { model: { primary: $model }, workspace: "/data/workspace" } },
+        channels: { telegram: { enabled: $tg, dmPolicy: "pairing" } },
+        mcp: { servers: { websearch: { url: $mcp, transport: "streamable-http", enabled: true } } }
+    }' > "$dir/openclaw.json"
+    chmod 600 "$dir/openclaw.json"
+}
+
+agent_service_yaml() {
+
+    # Host networking (it reaches the server, SearXNG and the MCP server
+    # on 127.0.0.1) with its own gateway on 127.0.0.1 only. Runs as your
+    # user, no new privileges, Low CPU priority.
+    [[ -n "$(agent_kind)" ]] || return 0
+    local uid gid z
+    uid="$(id -u)"
+    gid="$(id -g)"
+    z="$(volume_label)"
+    write_agent_env
+
+    if [[ "$(agent_kind)" == "zeroclaw" ]]; then
+        write_zeroclaw_config
+        cat <<YAML
+
+  agent:
+    image: $ZEROCLAW_IMAGE
+    container_name: ai-agent
+    network_mode: host
+    user: "$uid:$gid"
+    cpu_shares: $CLIENT_CPU_SHARES
+    depends_on:
+      - searxng
+    env_file: ./agent.env
+    environment:
+      - HOME=/zeroclaw-data
+      - ZEROCLAW_DATA_DIR=/zeroclaw-data/data
+      - ZEROCLAW_gateway__host=127.0.0.1
+      - ZEROCLAW_gateway__port=$ZEROCLAW_PORT
+      - ZEROCLAW_agents__main__model_provider=$(zeroclaw_slot).home
+      - "ZEROCLAW_providers__models__$(zeroclaw_slot)__home__uri=$(zeroclaw_server_uri)"
+      - "ZEROCLAW_providers__models__$(zeroclaw_slot)__home__model=$(agent_model)"
+    volumes:
+      - ./data/agent:/zeroclaw-data$z
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+YAML
+    else
+        write_openclaw_config
+        cat <<YAML
+
+  agent:
+    image: $OPENCLAW_IMAGE
+    container_name: ai-agent
+    network_mode: host
+    user: "$uid:$gid"
+    init: true
+    cpu_shares: $CLIENT_CPU_SHARES
+    depends_on:
+      - searxng
+      - mcp-searxng
+    env_file: ./agent.env
+    environment:
+      - HOME=/data
+      - OPENCLAW_HOME=/data
+      - OPENCLAW_STATE_DIR=/data/.openclaw
+      - OPENCLAW_CONFIG_PATH=/data/.openclaw/openclaw.json
+      - OPENCLAW_CONFIG_DIR=/data/.openclaw
+      - OPENCLAW_WORKSPACE_DIR=/data/workspace
+      - OPENCLAW_DISABLE_BONJOUR=1
+    command: ["node", "dist/index.js", "gateway", "--bind", "loopback", "--port", "$OPENCLAW_PORT"]
+    volumes:
+      - ./data/agent:/data$z
+    cap_drop:
+      - NET_RAW
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+YAML
+    fi
+}
+
+agent_apply() {
+    # Rewrites the files and (re)creates what changed.
+    write_interface_files "$(default_model)"
+    compose up -d --remove-orphans >/dev/null 2>&1
+}
+
+install_agent() {
+
+    is_installed || { error "Not installed. Run Setup > Install."; return 1; }
+    check_docker || return 1
+
+    if [[ -n "$(agent_kind)" ]]; then
+        info "$(agent_label) is installed."
+        confirm "Remove it?" && remove_agent
+        return 0
+    fi
+
+    local choice p
+    echo "Which agent? You'll chat with it on Telegram."
+    echo
+    echo "  1  ZeroClaw   light (Rust), works with every server (recommended)"
+    echo "  2  OpenClaw   the most complete; heavier, best with Ollama"
+    echo
+    echo "  0  Back"
+    echo
+    read -r -p "Select [1]: " choice || return 1
+    case "${choice:-1}" in
+        1) choice=zeroclaw ;;
+        2) choice=openclaw ;;
+        0) return 0 ;;
+        *) error "Invalid selection."; return 1 ;;
+    esac
+
+    if [[ "$choice" == "openclaw" && "$(server_kind)" != "ollama" ]]; then
+        warning "OpenClaw uses tools most reliably through Ollama's own API;"
+        warning "with $(server_label) it goes through the OpenAI-compatible one."
+        confirm "Install it anyway?" || return 0
+    fi
+
+    # Its gateway's port, and SearXNG's and the MCP server's unless they
+    # are ours, already running for the chat's web search.
+    local ours
+    ours="$(docker ps --format '{{.Names}}' 2>/dev/null)"
+    for p in "$( [[ "$choice" == "openclaw" ]] && echo "$OPENCLAW_PORT" || echo "$ZEROCLAW_PORT")" \
+             "$SEARXNG_PORT:ai-searxng" "$MCP_SEARXNG_PORT:ai-mcp-searxng"; do
+        [[ "$p" == *:* ]] && grep -qx "${p#*:}" <<< "$ours" && continue
+        if port_in_use "${p%%:*}"; then
+            error "Port ${p%%:*} is in use by another program: the agent needs it."
+            return 1
+        fi
+    done
+
+    save_setting AGENT "$choice"
+    info "Installing $(agent_label) (downloads its image the first time)..."
+    write_interface_files "$(default_model)"
+    if ! compose pull agent searxng >/dev/null 2>&1 || ! compose up -d --remove-orphans >/dev/null 2>&1; then
+        error "Could not start $(agent_label): check Agents > Logs."
+        return 1
+    fi
+
+    success "$(agent_label) running with $(agent_model) (only on this machine)."
+    echo
+    echo "Best with models that use tools well: gpt-oss 20B or Qwen3.6 35B-A3B."
+    if (( $(context_length) < 16384 )); then
+        warning "Agents need a longer context than the chat: set Models > Context size"
+        warning "to 16K or more (it takes more RAM)."
+    fi
+    echo
+    if confirm "Connect a Telegram bot now?"; then
+        echo
+        telegram_setup
+    else
+        info "Later: Agents > Telegram."
+    fi
+}
+
+remove_agent() {
+
+    local label
+    label="$(agent_label)"
+    save_setting AGENT ""
+    agent_apply
+    docker rmi "$ZEROCLAW_IMAGE" "$OPENCLAW_IMAGE" >/dev/null 2>&1
+    rm -f "$APP_DIR/agent.env"
+    success "$label removed."
+
+    if [[ -d "$DATA_DIR/agent" ]] && confirm "Also delete its memory and files (ai/data/agent)?"; then
+        rm -rf "$DATA_DIR/agent" && success "Deleted."
+    fi
+}
+
+telegram_setup() {
+
+    [[ -n "$(agent_kind)" ]] || { error "Install an agent first (Agents > Personal agent)."; return 1; }
+
+    local token code
+    echo "1. In Telegram, open @BotFather, send /newbot and follow the steps."
+    echo "2. Paste the bot token it gives you (Enter keeps the current one)."
+    echo
+    read -r -s -p "Bot token: " token || return 1
+    echo
+    if [[ -n "$token" ]]; then
+        if [[ ! "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+            error "That doesn't look like a bot token (123456:ABC...)."
+            return 1
+        fi
+        save_setting TELEGRAM_TOKEN "$token"
+    elif [[ -z "$(get_setting TELEGRAM_TOKEN)" ]]; then
+        error "No token."
+        return 1
+    fi
+
+    info "Restarting $(agent_label) with the bot..."
+    agent_apply
+    compose restart agent >/dev/null 2>&1
+    sleep 8
+
+    echo
+    if [[ "$(agent_kind)" == "zeroclaw" ]]; then
+        # Without known users it prints a one-time code to pair the first.
+        code="$(docker logs ai-agent 2>&1 | grep -i -o -E '/bind[ ]+[A-Za-z0-9-]+' | tail -n1)"
+        echo "3. Pair your account: send this to your bot in Telegram:"
+        echo
+        if [[ -n "$code" ]]; then
+            echo -e "     ${BOLD}$code${RESET}"
+        else
+            echo "     /bind <code>   (the code is in Agents > Logs)"
+        fi
+        echo
+        echo "Only the account that sends it can use the bot."
+    else
+        echo "3. Send any message to your bot in Telegram: it answers with a"
+        echo "   pairing code. Type it here to allow your account."
+        echo
+        read -r -p "Pairing code (Enter to do it later): " code || return 1
+        [[ -z "$code" ]] && { info "Later: Agents > Telegram, Enter to keep the token."; return 0; }
+        if [[ ! "$code" =~ ^[A-Za-z0-9-]+$ ]]; then
+            error "Invalid code."
+            return 1
+        fi
+        if docker exec ai-agent node dist/index.js pairing approve telegram "$code" >/dev/null 2>&1; then
+            success "Your Telegram account can use the bot."
+        else
+            error "Couldn't approve that code (codes expire after 1 hour): see Agents > Logs."
+            return 1
+        fi
+    fi
+}
+
+choose_agent_model() {
+
+    [[ -n "$(agent_kind)" ]] || { error "Install an agent first (Agents > Personal agent)."; return 1; }
+
+    local models=() m i choice
+    while IFS= read -r m; do
+        [[ -n "$m" ]] && ! model_makes_images "$m" && models+=("$m")
+    done < <(installed_models)
+    [[ "${#models[@]}" -gt 0 ]] || { error "No models installed: Models > Download."; return 1; }
+
+    echo "Model for $(agent_label) (now: $(agent_model)). The same one as the"
+    echo "chat keeps a single model in RAM."
+    echo
+    for i in "${!models[@]}"; do
+        printf "  %2d  %s\n" "$((i + 1))" "${models[$i]}"
+    done
+    echo
+    echo "   0  Back"
+    echo
+    read -r -p "Select: " choice || return 1
+    [[ "$choice" == "0" || -z "$choice" ]] && return 0
+    [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#models[@]} )) ||
+        { error "Invalid selection."; return 1; }
+
+    save_setting AGENT_MODEL "${models[$((choice - 1))]}"
+    agent_apply
+    success "$(agent_label) uses ${models[$((choice - 1))]}."
+}
+
+agent_status() {
+    local tg="Telegram not connected"
+    [[ -n "$(get_setting TELEGRAM_TOKEN)" ]] && tg="Telegram bot set"
+    if [[ -z "$(agent_kind)" ]]; then
+        echo -e "Agent       ${DIM}○ none${RESET}"
+    elif [[ "$(agent_state)" == "running" ]]; then
+        echo -e "Agent       ${GREEN}● ONLINE${RESET}  $(agent_label)  ${DIM}$(agent_model), $tg${RESET}"
+    else
+        echo -e "Agent       ${RED}● OFFLINE${RESET}  $(agent_label)"
+    fi
+}
+
+agent_logs() {
+    [[ -n "$(agent_kind)" ]] || { error "No agent installed."; return 1; }
+    docker logs --tail 60 ai-agent 2>&1 | strip_control
+}
+
 agents_status() {
     if [[ "$(client_kind)" == "builtin" ]]; then
         echo -e "Web search  ${DIM}○ needs LibreChat or Open WebUI${RESET}"
@@ -4134,13 +4620,19 @@ agents_menu() {
         header "Agents"
 
         agents_status
+        agent_status
         echo
         echo -e "${DIM}Agents are AIs with tools: they decide when to search the web, read"
-        echo -e "a page and answer with what they found. LibreChat: side panel >"
-        echo -e "Agents. Open WebUI: Web Search in each chat.${RESET}"
+        echo -e "a page and answer with what they found. In the chat: LibreChat >"
+        echo -e "Agents, Open WebUI > Web Search. Personal agent: on Telegram.${RESET}"
 
         echo
-        echo "  1  Web search (on/off)"
+        echo "  1  Web search in the chat (on/off)"
+        echo
+        echo "  2  Personal agent (install/remove)"
+        echo "  3  Telegram"
+        echo "  4  Agent model"
+        echo "  5  Agent logs"
         echo
         echo "  0  Back"
         echo
@@ -4149,6 +4641,10 @@ agents_menu() {
 
         case "$choice" in
             1) header "Web search"; toggle_web_search; pause ;;
+            2) header "Personal agent"; install_agent; pause ;;
+            3) header "Telegram"; telegram_setup; pause ;;
+            4) header "Agent model"; choose_agent_model; pause ;;
+            5) header "Agent logs"; agent_logs; pause ;;
             0) return ;;
             *) invalid_selection ;;
         esac
@@ -4157,11 +4653,15 @@ agents_menu() {
 }
 
 agents_usage() {
-    echo "Usage: $(basename "$0") agents [websearch|status]"
+    echo "Usage: $(basename "$0") agents [websearch|agent|telegram|model|logs|status]"
     echo
     echo "  (no argument)  interactive menu"
-    echo "  websearch      private web search for agents on/off (SearXNG)"
-    echo "  status         whether web search is on"
+    echo "  websearch      private web search in the chat on/off (SearXNG)"
+    echo "  agent          personal agent (ZeroClaw or OpenClaw) install/remove"
+    echo "  telegram       connect the agent's Telegram bot and your account"
+    echo "  model          the agent's model"
+    echo "  logs           the agent's last log lines"
+    echo "  status         web search and agent status"
 }
 
 agents_dispatch() {
@@ -4169,7 +4669,11 @@ agents_dispatch() {
     case "${1:-menu}" in
         menu)      agents_menu ;;
         websearch) toggle_web_search ;;
-        status)    agents_status ;;
+        agent)     install_agent ;;
+        telegram)  telegram_setup ;;
+        model)     choose_agent_model ;;
+        logs)      agent_logs ;;
+        status)    agents_status; agent_status ;;
         -h|--help|help) agents_usage ;;
         *)
             error "Unknown command: $1"
@@ -5170,7 +5674,7 @@ top_usage() {
     echo "  server  [args...]   start/stop/restart, status, logs"
     echo "  models  [args...]   download, remove, test models; memory, CPU, GPU"
     echo "  network [args...]   home network and Tailscale access, sign-ups"
-    echo "  agents  [args...]   web search for agents"
+    echo "  agents  [args...]   web search and a personal agent on Telegram"
     echo "  setup   [args...]   install, update, uninstall"
     echo
     echo "Run '$(basename "$0") <section> --help' for that section's own commands."

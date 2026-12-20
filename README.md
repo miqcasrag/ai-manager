@@ -39,7 +39,7 @@ Then go to **Setup > Install** and choose the server and the client.
 ./ai-manager.sh server       # start/stop, status, logs
 ./ai-manager.sh models       # download, remove, test models
 ./ai-manager.sh network      # home network and Tailscale access
-./ai-manager.sh agents       # web search for agents
+./ai-manager.sh agents       # web search, personal agent on Telegram
 ./ai-manager.sh setup        # install, update, uninstall
 ```
 
@@ -87,8 +87,18 @@ that only this machine can reach:
 - **Open WebUI** — the Web Search toggle in each chat (3 results, no
   embedding step, quicker on CPU).
 
+**Personal agent** (optional): [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw)
+(light, works with every server) or [OpenClaw](https://github.com/openclaw/openclaw)
+(the most complete, best with Ollama), in its own container. You chat
+with it on Telegram: create a bot with @BotFather, paste its token and
+pair your account (only your account can use it). It uses this
+machine's server and the private SearXNG, runs as your user with no new
+privileges, keeps its memory and files in `ai/data/agent`, and asks on
+Telegram before risky actions. Nothing is opened to the internet: it
+connects out to Telegram.
+
 Works best with models that use tools well (gpt-oss 20B, Qwen3.6
-35B-A3B); KoboldCpp's tool use is limited.
+35B-A3B) and a context of 16K or more; KoboldCpp's tool use is limited.
 
 ### 5. Setup
 - **Install** — Docker, the server and client you choose, a first model
