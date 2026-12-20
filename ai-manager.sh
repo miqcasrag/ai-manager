@@ -4245,7 +4245,7 @@ write_agent_proxy_config() {
 http_port 3128
 
 acl private_dst dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4
-acl private_dst dst ::1 fc00::/7 fe80::/10 ff00::/8
+acl private_dst dst ::/128 ::1 ::ffff:0:0/96 64:ff9b::/96 2001::/32 2002::/16 fc00::/7 fe80::/10 ff00::/8
 acl web_ports port 80 443
 acl SSL_ports port 443
 acl CONNECT method CONNECT
@@ -4553,12 +4553,16 @@ $(agent_proxy_env_yaml)
 YAML
     fi
 
-    # The isolated network (last in the file).
+    # The isolated network (last in the file): internal (no route out)
+    # and without an address for this machine on it, so the agent can't
+    # reach the host's own services through the network's gateway.
     cat <<YAML
 
 networks:
   agent:
     internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
 YAML
 }
 
