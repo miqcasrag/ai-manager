@@ -226,6 +226,7 @@ kcpp_add_text_catalog() {
     # KoboldCpp and ik_llama.cpp run the same GGUF files as llama.cpp:
     # their chat, code and fast models (pictures need other files there).
     local entry srv use name size desc
+    KOBOLDCPP_TEXT_SOURCES=()
     for entry in "${MODEL_CATALOG[@]}"; do
         IFS='|' read -r srv use name size desc <<< "$entry"
         [[ "$srv" == "llamacpp" && "$use" != "vision" ]] || continue
@@ -245,6 +246,11 @@ OLLAMA_SITE="https://ollama.com"
 OLLAMA_REGISTRY="https://registry.ollama.ai"
 HF_SITE="https://huggingface.co"
 HF_API="$HF_SITE/api"
+# The recommended models, kept up to date in the repository (see
+# models.list), and LocalAI's gallery index (the one its server reads).
+MODEL_LIST_URL="https://raw.githubusercontent.com/miqcasrag/ai-manager/main/models.list"
+LOCALAI_GALLERY_INDEX="https://raw.githubusercontent.com/mudler/LocalAI/master/gallery/index.yaml"
+MODEL_CHECK_HOURS=24
 
 # Share of the machine's total RAM kept for the system and other services
 # (never less than 2 GB); the rest is what a model may use.
@@ -1851,24 +1857,303 @@ ollama_pull_model() {
 }
 
 model_size_gb() {
-    # Download size of a model (GB): from the catalogue, else (Ollama)
-    # asked to Ollama's registry; empty when unknown.
+    # Download size of a model (GB): from the catalogue (or its last
+    # check), else (Ollama) asked to Ollama's registry; empty when unknown.
     local entry srv use name size desc
+    local -A checked=()
+    model_checks_read checked
     for entry in "${MODEL_CATALOG[@]}"; do
         IFS='|' read -r srv use name size desc <<< "$entry"
-        [[ "$srv" == "$(server_kind)" && "$name" == "$1" ]] && { echo "$size"; return 0; }
+        if [[ "$srv" == "$(server_kind)" && "$name" == "$1" ]]; then
+            entry="${checked[$name]:-}"
+            [[ "$entry" == ok\|?* ]] && size="${entry#ok|}"
+            echo "$size"
+            return 0
+        fi
     done
     [[ "$(server_kind)" == "ollama" ]] && registry_size_gb "$1"
     return 0
 }
 
 catalog_entries() {
-    # This server's catalogue lines for one use ($1), as "name|size|desc".
-    local entry srv use name size desc
+    # This server's catalogue lines for one use ($1), as "name|size|desc":
+    # without the ones its source no longer has, with the size it has now.
+    local entry srv use name size desc kind st
+    local -A checked=()
+    kind="$(server_kind)"
+    model_checks_read checked
     for entry in "${MODEL_CATALOG[@]}"; do
         IFS='|' read -r srv use name size desc <<< "$entry"
-        [[ "$srv" == "$(server_kind)" && "$use" == "$1" ]] && echo "$name|$size|$desc"
+        [[ "$srv" == "$kind" && "$use" == "$1" ]] || continue
+        st="${checked[$name]:-}"
+        [[ "$st" == "missing|"* ]] && ! model_installed "$name" && continue
+        [[ "$st" == ok\|?* ]] && size="${st#ok|}"
+        echo "$name|$size|$desc"
     done
+}
+
+# ------------------------------------------------------------
+# Recommended models: models.list from the repository (cached in
+# ai/cache), and a daily check that each one is still where it's
+# downloaded from (hidden when it's gone), with its current size.
+# ------------------------------------------------------------
+
+model_cache_dir() {
+    echo "$APP_DIR/cache"
+}
+
+model_list_line_ok() {
+
+    # $1 = one line of models.list. Only plain names and descriptions:
+    # they end up in menus, URLs and configuration files.
+    local srv use name size desc src extra
+    local desc_re="^[A-Za-z0-9 ,.+~()/'-]*\$"
+    IFS='|' read -r srv use name size desc src extra <<< "$1"
+    [[ -z "$extra" ]] || return 1
+    [[ "$srv" =~ ^(ollama|llamacpp|localai|koboldcpp)$ ]] || return 1
+    [[ "$use" =~ ^(chat|code|fast|vision)$ ]] || return 1
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ && "$name" != *..* ]] || return 1
+    [[ "$size" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+    [[ "$desc" =~ $desc_re ]] || return 1
+    case "$srv" in
+        koboldcpp)
+            [[ "$use" == "vision" ]] && kcpp_safe_name "$name" &&
+                [[ "$src" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.gguf$ && "$src" != *..* ]]
+            ;;
+        llamacpp) [[ -z "$src" && "$name" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+:[A-Za-z0-9_]+$ ]] ;;
+        *)        [[ -z "$src" ]] ;;
+    esac
+}
+
+model_list_valid_lines() {
+    # $1 = file. Its usable lines; fails when there are too few of them
+    # (not a model list).
+    local line n=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "${line// /}" || "$line" == \#* ]] && continue
+        model_list_line_ok "$line" || continue
+        echo "$line"
+        n=$((n + 1))
+    done < "$1"
+    (( n >= 5 ))
+}
+
+model_list_apply() {
+
+    # $1 = file: its models replace the catalogue.
+    local -a lines=()
+    local line srv use name size desc src
+    mapfile -t lines < <(model_list_valid_lines "$1") || return 1
+    (( ${#lines[@]} >= 5 )) || return 1
+
+    MODEL_CATALOG=()
+    KOBOLDCPP_IMAGE_SOURCES=()
+    for line in "${lines[@]}"; do
+        IFS='|' read -r srv use name size desc src <<< "$line"
+        MODEL_CATALOG+=("$srv|$use|$name|$size|$desc")
+        [[ -n "$src" ]] && KOBOLDCPP_IMAGE_SOURCES+=("$name|$src")
+    done
+    kcpp_add_text_catalog
+}
+
+model_list_load() {
+    # At start, no network: the newest of the last downloaded list and
+    # the one next to the script (a git clone); else the built-in one.
+    local f best=""
+    for f in "$(model_cache_dir)/models.list" "$SCRIPT_DIR/models.list"; do
+        [[ -f "$f" ]] || continue
+        [[ -z "$best" || "$f" -nt "$best" ]] && best="$f"
+    done
+    [[ -n "$best" ]] && model_list_apply "$best"
+    return 0
+}
+
+MODEL_LIST_FETCHED=""
+
+model_list_refresh() {
+
+    # Once per run: the latest list from the repository.
+    [[ -z "$MODEL_LIST_FETCHED" ]] || return 0
+    MODEL_LIST_FETCHED=1
+
+    local dir tmp
+    dir="$(model_cache_dir)"
+    mkdir -p "$dir" 2>/dev/null || return 0
+    tmp="$(mktemp "$dir/models.list.XXXXXX")" || return 0
+
+    if curl -fsSL -m 8 -o "$tmp" "$MODEL_LIST_URL" 2>/dev/null &&
+        model_list_valid_lines "$tmp" >/dev/null && model_list_apply "$tmp"; then
+        mv -f "$tmp" "$dir/models.list"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+model_checks_read() {
+    # $1 = name of an associative array: name -> "ok|GB" / "missing|"
+    # for this server's models checked in the last MODEL_CHECK_HOURS.
+    local -n _into="$1"
+    local f kind now srv name st size when
+    f="$(model_cache_dir)/models-checked"
+    [[ -f "$f" ]] || return 0
+    kind="$(server_kind)"
+    now="$(date +%s)"
+    while IFS='|' read -r srv name st size when; do
+        [[ "$srv" == "$kind" && "$when" =~ ^[0-9]+$ ]] || continue
+        (( now - when < MODEL_CHECK_HOURS * 3600 )) || continue
+        _into["$name"]="$st|$size"
+    done < "$f"
+}
+
+check_ollama_model() {
+
+    # $1 = model[:tag] -> "ok|GB", "missing|" or "unknown|".
+    local name="${1%%:*}" tag="latest" path out code bytes
+    [[ "$1" == *:* ]] && tag="${1#*:}"
+    [[ "$name" == */* ]] && path="$name" || path="library/$name"
+    out="$(mktemp)"
+    code="$(curl -sS -m 10 -o "$out" -w '%{http_code}' \
+        -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+        "$OLLAMA_REGISTRY/v2/$path/manifests/$tag" 2>/dev/null)"
+    bytes="$(jq -r '[.layers[]?.size] | add // empty | (. / 1e8 | round) / 10' "$out" 2>/dev/null)"
+    rm -f "$out"
+    case "$code" in
+        200) [[ "$bytes" =~ ^[0-9]+(\.[0-9]+)?$ && "$bytes" != "0" ]] && echo "ok|$bytes" || echo "ok|" ;;
+        404) echo "missing|" ;;
+        *)   echo "unknown|" ;;
+    esac
+}
+
+check_hf_model() {
+
+    # $1 = "repo:quant" (all its files of that quantization) or
+    # "repo/file" -> "ok|GB", "missing|" or "unknown|".
+    local repo quant="" file="" out code bytes
+    if [[ "$1" == *:* ]]; then
+        repo="${1%%:*}"
+        quant="${1##*:}"
+    else
+        repo="$(cut -d/ -f1-2 <<< "$1")"
+        file="$(cut -d/ -f3- <<< "$1")"
+    fi
+    out="$(mktemp)"
+    code="$(curl -sS -m 15 -o "$out" -w '%{http_code}' "$HF_API/models/$repo?blobs=true" 2>/dev/null)"
+    if [[ -n "$quant" ]]; then
+        bytes="$(jq -r --arg q "(^|[-_./])${quant}([-_.]|$)" '[.siblings[]?
+            | select(.rfilename | test("\\.gguf$"; "i"))
+            | select(.rfilename | test("mmproj"; "i") | not)
+            | select(.rfilename | test($q; "i")) | .size // .lfs.size // 0]
+            | if length == 0 then empty else (add / 1e8 | round) / 10 end' "$out" 2>/dev/null)"
+    else
+        bytes="$(jq -r --arg f "$file" '[.siblings[]? | select(.rfilename == $f)
+            | .size // .lfs.size // 0] | if length == 0 then empty else (add / 1e8 | round) / 10 end' "$out" 2>/dev/null)"
+    fi
+    rm -f "$out"
+    case "$code" in
+        200)
+            # (Size in GB, 0 when Hugging Face doesn't say.)
+            if [[ "$bytes" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+                [[ "$bytes" == "0" ]] && echo "ok|" || echo "ok|$bytes"
+            else
+                echo "missing|"
+            fi
+            ;;
+        401|404) echo "missing|" ;;
+        *)       echo "unknown|" ;;
+    esac
+}
+
+localai_gallery_names() {
+
+    # LocalAI's gallery names, one per line (index downloaded once a day).
+    local dir tmp
+    dir="$(model_cache_dir)"
+    if [[ ! -s "$dir/localai-gallery.names" ]] ||
+        [[ -n "$(find "$dir/localai-gallery.names" -mmin +$((MODEL_CHECK_HOURS * 60)) 2>/dev/null)" ]]; then
+        mkdir -p "$dir" 2>/dev/null
+        tmp="$(mktemp "$dir/localai-gallery.XXXXXX")" || return 1
+        if curl -fsSL -m 60 "$LOCALAI_GALLERY_INDEX" 2>/dev/null |
+            sed -nE 's/^[[:space:]]*(- )?name: *"?([^"]+)"?[[:space:]]*$/\2/p' | sort -u > "$tmp" &&
+            [[ "$(wc -l < "$tmp")" -gt 100 ]]; then
+            mv -f "$tmp" "$dir/localai-gallery.names"
+        else
+            rm -f "$tmp"
+        fi
+    fi
+    [[ -s "$dir/localai-gallery.names" ]] && cat "$dir/localai-gallery.names"
+}
+
+check_catalog_model() {
+    # $1 = catalogue name of this server's model -> "ok|GB", "missing|"
+    # or "unknown|" (can't tell now: it stays listed).
+    local src
+    case "$(server_kind)" in
+        ollama)   check_ollama_model "$1" ;;
+        llamacpp) check_hf_model "$1" ;;
+        koboldcpp|ikllama)
+            src="$(kcpp_source "$1")" || { echo "unknown|"; return 0; }
+            check_hf_model "$src"
+            ;;
+        localai)
+            if [[ ! -s "$(model_cache_dir)/localai-gallery.names" ]]; then
+                echo "unknown|"
+            elif grep -qxF "$1" "$(model_cache_dir)/localai-gallery.names"; then
+                echo "ok|"
+            else
+                echo "missing|"
+            fi
+            ;;
+        *) echo "unknown|" ;;
+    esac
+}
+
+declare -A MODEL_CHECKED_RUN=()
+
+model_checks_run() {
+
+    # $1 = use. Checks the models of that use not checked lately (all at
+    # once, in the background) and saves what it learns.
+    local kind f tmpdir entry srv use name size desc i=0 line
+    local -a todo=()
+    local -A checked=()
+    command -v jq >/dev/null 2>&1 || return 0
+    kind="$(server_kind)"
+    model_checks_read checked
+
+    for entry in "${MODEL_CATALOG[@]}"; do
+        IFS='|' read -r srv use name size desc <<< "$entry"
+        [[ "$srv" == "$kind" && "$use" == "$1" ]] || continue
+        [[ -n "${checked[$name]:-}" || -n "${MODEL_CHECKED_RUN[$kind|$name]:-}" ]] && continue
+        todo+=("$name")
+    done
+    (( ${#todo[@]} > 0 )) || return 0
+
+    info "Checking the list of models..." >&2
+    mkdir -p "$(model_cache_dir)" 2>/dev/null || return 0
+    f="$(model_cache_dir)/models-checked"
+    tmpdir="$(mktemp -d)" || return 0
+
+    [[ "$kind" == "localai" ]] && localai_gallery_names >/dev/null
+
+    for name in "${todo[@]}"; do
+        check_catalog_model "$name" > "$tmpdir/$i" &
+        i=$((i + 1))
+    done
+    wait
+
+    i=0
+    for name in "${todo[@]}"; do
+        MODEL_CHECKED_RUN["$kind|$name"]=1
+        line="$(cat "$tmpdir/$i" 2>/dev/null)"
+        i=$((i + 1))
+        [[ "$line" == ok\|* || "$line" == missing\|* ]] || continue
+        # Replace what was known about it.
+        if [[ -f "$f" ]]; then
+            awk -F'|' -v s="$kind" -v n="$name" '!($1 == s && $2 == n)' "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"
+        fi
+        echo "$kind|$name|$line|$(date +%s)" >> "$f"
+    done
+    rm -rf "$tmpdir"
 }
 
 registry_size_gb() {
@@ -2133,8 +2418,15 @@ pick_model() {
             [[ "$key" == "$use" ]] && break
         done
 
+        model_list_refresh
+        model_checks_run "$use"
+
         rec="$(recommended_model "$use")"
         mapfile -t lines < <(catalog_entries "$use")
+        if [[ ${#lines[@]} -eq 0 ]]; then
+            warning "No recommended models for this use right now: use \"$(server_search_label)\"." >&2
+            continue
+        fi
         [[ "$use" == "vision" ]] && label="Images"
         width=22
         for entry in "${lines[@]}"; do
@@ -6257,6 +6549,8 @@ top_usage() {
     echo
     echo "Run '$(basename "$0") <section> --help' for that section's own commands."
 }
+
+model_list_load
 
 if [[ "$EUID" -eq 0 ]]; then
     error "Run this script as your normal user (it asks for sudo when needed)."

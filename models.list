@@ -1,0 +1,82 @@
+# ai-manager: recommended models, read by ai-manager.sh from GitHub
+# each time its model menu opens (its built-in list is the fallback).
+#
+# One model per line: server|use|name|download GB|description[|source]
+#   server: ollama, llamacpp, localai or koboldcpp
+#           (KoboldCpp and ik_llama.cpp also get the llamacpp text models)
+#   use:    chat, code, fast or vision
+#   name:   Ollama library name, Hugging Face "repo:quant" (llamacpp),
+#           LocalAI gallery name, or a .gguf file name (koboldcpp pictures)
+#   source: only for koboldcpp pictures, Hugging Face "repo/file"
+# Within each use: from the most complete to the lightest.
+# Descriptions: letters, digits, spaces and , . + ~ ( ) / ' - only.
+
+ollama|chat|qwen3.6:35b-a3b|23|MoE ~3B active, top quality
+ollama|chat|qwen3.5:35b|22|MoE ~3B active
+ollama|chat|gemma4:26b-a4b-it-qat|16|MoE ~4B active, multilingual
+ollama|chat|gpt-oss:20b|14|MoE ~3.6B active, OpenAI
+ollama|chat|qwen3.5:9b|6.6|dense, good Spanish
+ollama|chat|qwen3.5:4b|3.4|light all-rounder, good Spanish
+ollama|chat|qwen3.5:2b|2.7|lighter
+ollama|chat|qwen3.5:0.8b|1.2|tiny, basic answers
+ollama|code|qwen3-coder:30b|19|MoE ~3B active, best coder
+ollama|code|gpt-oss:20b|14|MoE ~3.6B active, reasoning + code
+ollama|code|qwen2.5-coder:14b|9.0|dense, slower on CPU
+ollama|code|qwen2.5-coder:7b|4.7|dense
+ollama|code|qwen2.5-coder:3b|1.9|light
+ollama|code|qwen2.5-coder:1.5b|1.0|tiny, completions
+ollama|fast|qwen3:30b|19|MoE ~3B active, large but quick
+ollama|fast|lfm2:24b|14|MoE 2B active, fast for its size
+ollama|fast|granite4:7b-a1b-h|4.2|MoE ~1B active, very fast
+ollama|fast|qwen3.5:2b|2.7|small
+ollama|fast|granite4:3b-h|1.9|small
+ollama|fast|qwen3.5:0.8b|1.2|tiny
+ollama|fast|gemma3:1b|0.8|tiny
+ollama|vision|gemma4:26b-a4b-it-qat|16|reads pictures, MoE ~4B active
+ollama|vision|gemma4:12b-it-qat|7.2|reads pictures, multilingual
+ollama|vision|qwen3.5:9b|6.6|reads pictures, good Spanish
+ollama|vision|gemma4:e4b-it-qat|6.1|reads pictures, multilingual
+ollama|vision|gemma4:e2b-it-qat|4.3|reads pictures, light
+ollama|vision|qwen3.5:4b|3.4|reads pictures, good Spanish
+
+llamacpp|chat|ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0|15|MoE ~4B active, multilingual
+llamacpp|chat|ggml-org/gpt-oss-20b-GGUF:mxfp4|14|MoE ~3.6B active, OpenAI
+llamacpp|chat|ggml-org/gemma-4-12B-it-GGUF:Q4_0|7.4|dense, multilingual
+llamacpp|chat|ibm-granite/granite-4.2-8b-GGUF:Q4_K_M|5.0|dense
+llamacpp|chat|MaziyarPanahi/Qwen3-8B-GGUF:Q4_K_M|5.0|dense
+llamacpp|chat|ggml-org/gemma-4-E4B-it-GGUF:Q4_0|5.2|light all-rounder, multilingual
+llamacpp|chat|MaziyarPanahi/Qwen3-4B-GGUF:Q4_K_M|2.5|light
+llamacpp|code|unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M|19|MoE ~3B active, best coder
+llamacpp|code|ggml-org/gpt-oss-20b-GGUF:mxfp4|14|MoE ~3.6B active, reasoning + code
+llamacpp|code|MaziyarPanahi/Qwen3-8B-GGUF:Q4_K_M|5.0|dense
+llamacpp|code|MaziyarPanahi/Qwen3-4B-GGUF:Q4_K_M|2.5|light
+llamacpp|fast|bartowski/Qwen_Qwen3-30B-A3B-GGUF:Q4_K_M|19|MoE ~3B active, large but quick
+llamacpp|fast|ibm-granite/granite-4.2-3b-GGUF:Q4_K_M|2.0|small
+llamacpp|fast|MaziyarPanahi/Qwen3-1.7B-GGUF:Q4_K_M|1.1|tiny
+llamacpp|vision|ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0|15|reads pictures, MoE ~4B active
+llamacpp|vision|ggml-org/gemma-4-12B-it-GGUF:Q4_0|7.4|reads pictures, multilingual
+llamacpp|vision|ggml-org/gemma-4-E4B-it-GGUF:Q4_0|5.2|reads pictures, multilingual
+llamacpp|vision|ggml-org/gemma-4-E2B-it-GGUF:Q4_0|3.4|reads pictures, light
+
+localai|chat|qwen3.5-35b-a3b|22|MoE ~3B active, top quality
+localai|chat|gemma-4-26b-a4b-it-qat-q4_0|16|MoE ~4B active, multilingual
+localai|chat|gpt-oss-20b|14|MoE ~3.6B active, OpenAI
+localai|chat|gemma-4-12b-it-qat-q4_0|7.2|dense, multilingual
+localai|chat|gemma-4-e4b-it-qat-q4_0|6.1|light all-rounder, multilingual
+localai|chat|qwen3-4b|2.5|light
+localai|code|qwen3-coder-30b-a3b-instruct|19|MoE ~3B active, best coder
+localai|code|gpt-oss-20b|14|MoE ~3.6B active, reasoning + code
+localai|code|qwen3-8b|5.0|dense
+localai|code|qwen3-4b|2.5|light
+localai|fast|qwen3-30b-a3b|19|MoE ~3B active, large but quick
+localai|fast|lfm2-24b-a2b|14|MoE 2B active, fast for its size
+localai|fast|granite-4.2-3b-q4|2.0|small
+localai|fast|qwen3-1.7b|1.1|tiny
+localai|vision|flux.2-klein-4b-q8_0-ggml|7.5|creates pictures, best quality (slow on CPU)
+localai|vision|Z-Image-Turbo|6.5|creates pictures, photorealistic, few steps
+localai|vision|sd-1.5-ggml|1.6|creates pictures, light and quickest
+localai|vision|gemma-4-e4b-it-qat-q4_0|6.1|reads pictures, multilingual
+
+koboldcpp|vision|dreamshaperXL_v2_q4_k.gguf|2.8|creates pictures, best quality (SDXL)|koboldcpp/imgmodel/dreamshaperXL_v2_q4_k.gguf
+koboldcpp|vision|picx_real_q8_0.gguf|1.8|creates pictures, photorealistic|koboldcpp/imgmodel/picx_real_q8_0.gguf
+koboldcpp|vision|sdxs-512-tinySDdistilled_Q8_0.gguf|0.7|creates pictures, tiny and quickest|koboldcpp/imgmodel/sdxs-512-tinySDdistilled_Q8_0.gguf

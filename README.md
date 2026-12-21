@@ -56,6 +56,10 @@ Run `./ai-manager.sh <section> --help` for each section's commands.
   the list marks which fit in this machine's RAM and recommends the best
   one that does. Or search for more: ollama.com (Ollama), Hugging Face
   (llama.cpp, KoboldCpp, ik_llama.cpp) or LocalAI's gallery.
+- The recommended models come from [models.list](models.list), read from
+  GitHub when the model menu opens, so the list stays current without
+  updating the script. Once a day each model is checked where it's
+  downloaded from: ones that are gone are hidden, and sizes are updated.
 - Remove models and test their speed (picture models make a test
   picture). With KoboldCpp, the picture model loads together with the
   chat model.
