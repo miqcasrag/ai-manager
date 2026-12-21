@@ -1026,6 +1026,10 @@ wait_for_server() {
 
 ensure_server_running() {
 
+    if [[ "$(server_kind)" == "ikllama" ]] && ik_cpu_changed; then
+        warning "ik_llama.cpp was built for another CPU: rebuild it in Setup > Update."
+    fi
+
     server_running && return 0
 
     check_docker || return 1
@@ -2851,7 +2855,7 @@ ik_write_config() {
 
 ikllama_service_yaml() {
 
-    # Its own image, built here (Server > Update image rebuilds it), so
+    # Its own image, built here (Setup > Update offers to rebuild it), so
     # "docker compose pull" leaves it alone. Runs as your user, models
     # and config read-only.
     local uid gid ro=":ro"
@@ -2884,14 +2888,40 @@ ik_cpu_ok() {
     [[ "$(uname -m)" == "x86_64" ]] && grep -qw avx2 /proc/cpuinfo 2>/dev/null
 }
 
+ik_cpu_signature() {
+    # The CPU model and its instruction sets: what GGML_NATIVE builds for.
+    local model flags
+    model="$(grep -m1 '^model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2-)"
+    flags="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | tr ' ' '\n' | sort | tr -d '\n')"
+    printf '%s|%s' "$model" "$flags" | sha256sum | cut -c1-16
+}
+
+ik_cpu_changed() {
+    # Built for another CPU (the image or ai/ moved to another machine,
+    # or the CPU was replaced): it may not even start here.
+    local built
+    built="$(get_setting IK_CPU)"
+    [[ -n "$built" && "$built" != "$(ik_cpu_signature)" ]]
+}
+
 ik_build_image() {
 
     # Compiles ik_llama.cpp from its repository for this CPU (its own
     # recipe, docker/ik_llama-cpu.Containerfile, with llama-swap).
+    # GGML_NATIVE detects this CPU at every build. Docker reuses earlier
+    # build steps and the compiler cache when the code hasn't changed:
+    # right on the same CPU, wrong on another one, so then the build
+    # starts from scratch.
+    local fresh=()
+    if ik_cpu_changed || ! docker image inspect "$IKLLAMA_IMAGE" >/dev/null 2>&1; then
+        fresh=(--no-cache --build-arg USE_CCACHE=false)
+        ik_cpu_changed && info "This CPU isn't the one it was built for: building from scratch."
+    fi
+
     info "Building ik_llama.cpp for this CPU: 15-30 minutes, the CPU at full"
     info "load meanwhile (other services slow down)."
     echo
-    if ! docker build --target swap \
+    if ! docker build --target swap "${fresh[@]}" \
             --build-arg GGML_NATIVE=ON \
             --build-arg BUILDKIT_CONTEXT_KEEP_GIT_DIR=1 \
             -f docker/ik_llama-cpu.Containerfile \
@@ -2899,7 +2929,8 @@ ik_build_image() {
         error "The build failed (see above)."
         return 1
     fi
-    success "ik_llama.cpp built."
+    save_setting IK_CPU "$(ik_cpu_signature)"
+    success "ik_llama.cpp built for this CPU."
 }
 
 server_service_yaml() {
@@ -5452,9 +5483,13 @@ update_server() {
     info "Updating $(server_label) and $(ui_label)..."
     write_interface_files "$(default_model)"
 
-    if [[ "$(server_kind)" == "ikllama" ]] &&
-       confirm "Also rebuild ik_llama.cpp with its latest code (15-30 minutes)?"; then
-        ik_build_image || true
+    if [[ "$(server_kind)" == "ikllama" ]]; then
+        if ik_cpu_changed; then
+            warning "ik_llama.cpp was built for another CPU: it must be rebuilt here."
+            confirm_yes "Rebuild it now (15-30 minutes)?" && { ik_build_image || true; }
+        elif confirm "Also rebuild ik_llama.cpp with its latest code (15-30 minutes)?"; then
+            ik_build_image || true
+        fi
     fi
 
     if compose pull && compose up -d; then
