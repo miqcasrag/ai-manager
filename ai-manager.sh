@@ -2877,6 +2877,13 @@ $(common_limits_yaml)
 EOF
 }
 
+ik_cpu_ok() {
+    # Its build here: an x86-64 CPU with AVX2 (Intel since 2013's Haswell,
+    # AMD since 2015's Excavator / every Ryzen). ARM (e.g. a Raspberry Pi)
+    # isn't covered by its Docker recipe.
+    [[ "$(uname -m)" == "x86_64" ]] && grep -qw avx2 /proc/cpuinfo 2>/dev/null
+}
+
 ik_build_image() {
 
     # Compiles ik_llama.cpp from its repository for this CPU (its own
@@ -5174,8 +5181,12 @@ choose_server() {
     echo "  2  llama.cpp   chat and code; lightest, uses almost any graphics card"
     echo "  3  LocalAI     all in one: chat, code and creating pictures; heavier"
     echo "  4  KoboldCpp   chat, code and creating pictures; light, a single program"
-    echo "  5  ik_llama.cpp  chat and code; fastest on CPU (no graphics card), built"
-    echo "                 on this machine the first time (15-30 minutes)"
+    if ik_cpu_ok; then
+        echo "  5  ik_llama.cpp  chat and code; fastest on CPU (no graphics card), built"
+        echo "                 on this machine the first time (15-30 minutes)"
+    else
+        echo -e "  ${DIM}5  ik_llama.cpp  needs an x86-64 CPU with AVX2 (not this one)${RESET}"
+    fi
     echo
     read -r -p "Select [1]: " choice || return 1
 
@@ -5184,7 +5195,10 @@ choose_server() {
         2) save_setting SERVER llamacpp ;;
         3) save_setting SERVER localai ;;
         4) save_setting SERVER koboldcpp ;;
-        5) save_setting SERVER ikllama ;;
+        5)
+            ik_cpu_ok || { error "ik_llama.cpp needs an x86-64 CPU with AVX2."; return 1; }
+            save_setting SERVER ikllama
+            ;;
         *) error "Invalid selection."; return 1 ;;
     esac
 }

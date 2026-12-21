@@ -130,6 +130,7 @@ Works best with models that use tools well (gpt-oss 20B, Qwen3.6
 - The first account created in the client is the administrator.
 - ik_llama.cpp is compiled on this machine for its CPU (15-30 minutes,
   the CPU at full load meanwhile); Setup > Update offers to rebuild it.
+  It needs an x86-64 CPU with AVX2 (Intel since 2013, AMD Ryzen).
 
 ## Disclaimer
 
