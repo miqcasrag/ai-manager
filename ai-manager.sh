@@ -339,11 +339,14 @@ invalid_selection() {
 
 get_setting() {
 
-    # $1 = key, $2 = default
-    local value=""
+    # $1 = key, $2 = default. Read with bash alone (no grep/tail/cut):
+    # it's called hundreds of times while writing the configuration.
+    local value="" line
 
     if [[ -f "$SETTINGS_FILE" ]]; then
-        value="$(grep -E "^$1=" "$SETTINGS_FILE" 2>/dev/null | tail -n1 | cut -d= -f2-)"
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" == "$1="* ]] && value="${line#*=}"
+        done < "$SETTINGS_FILE"
     fi
 
     echo "${value:-${2:-}}"
@@ -467,7 +470,7 @@ gpu_vendor() {
     local f v found=""
     for f in /sys/class/drm/card*/device/vendor; do
         [[ -r "$f" ]] || continue
-        v="$(cat "$f" 2>/dev/null)"
+        read -r v < "$f" 2>/dev/null || continue
         case "$v" in
             0x10de) echo nvidia; return 0 ;;
             0x1002) found="amd" ;;
@@ -484,10 +487,6 @@ gpu_label() {
         intel)  echo "Intel" ;;
         *)      echo "GPU" ;;
     esac
-}
-
-gpu_available() {
-    [[ -n "$(gpu_vendor)" ]]
 }
 
 server_gpu_capable() {
@@ -956,16 +955,6 @@ ollama_running() {
 
 ollama_version() {
     curl -fsS "$OLLAMA_URL/api/version" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
-}
-
-wait_for_ollama() {
-
-    local i
-    for i in $(seq 1 60); do
-        ollama_running && return 0
-        sleep 1
-    done
-    return 1
 }
 
 ol() {
