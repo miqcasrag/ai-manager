@@ -10,6 +10,7 @@ in), reachable from your home network and through **Tailscale**.
 | **llama.cpp** | Chat and code; lightest, uses almost any graphics card |
 | **LocalAI** | All in one: chat, code and creating pictures |
 | **KoboldCpp** | Chat, code and creating pictures; light, a single program |
+| **ik_llama.cpp** | Chat and code; fastest on CPU (no graphics card), built on this machine |
 
 | Clients | |
 |---|---|
@@ -54,7 +55,7 @@ Run `./ai-manager.sh <section> --help` for each section's commands.
 - Download models by use (general chat, coding, fast answers, images):
   the list marks which fit in this machine's RAM and recommends the best
   one that does. Or search for more: ollama.com (Ollama), Hugging Face
-  (llama.cpp, KoboldCpp) or LocalAI's gallery.
+  (llama.cpp, KoboldCpp, ik_llama.cpp) or LocalAI's gallery.
 - Remove models and test their speed (picture models make a test
   picture). With KoboldCpp, the picture model loads together with the
   chat model.
@@ -127,6 +128,8 @@ Works best with models that use tools well (gpt-oss 20B, Qwen3.6
   KoboldCpp are protected by an API key, LocalAI's page also by accounts, and
   LibreChat's database by its own password.
 - The first account created in the client is the administrator.
+- ik_llama.cpp is compiled on this machine for its CPU (15-30 minutes,
+  the CPU at full load meanwhile); Setup > Update offers to rebuild it.
 
 ## Disclaimer
 

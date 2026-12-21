@@ -14,6 +14,7 @@ set -o pipefail
 #             llama.cpp   chat and code, lightest
 #             LocalAI     all in one: chat, code and image generation
 #             KoboldCpp   chat, code and image generation; light
+#             ik_llama.cpp  llama.cpp tuned for CPUs, built on this machine
 #   Clients   LibreChat   full chat app with accounts (default)
 #             Open WebUI  lighter chat app with accounts
 #             Built-in    the server's own web page (llama.cpp, LocalAI,
@@ -74,6 +75,15 @@ LOCALAI_CONTAINER="ai-localai"
 KOBOLDCPP_PORT=5001
 KOBOLDCPP_IMAGE="docker.io/koboldai/koboldcpp:latest"
 KOBOLDCPP_CONTAINER="ai-koboldcpp"
+
+# ik_llama.cpp: llama.cpp tuned for CPUs (faster prompts, MoE models,
+# its own quantizations). Built here, for this very CPU (its ready-made
+# image is built for another machine's CPU), with llama-swap loading
+# the model a request names.
+IKLLAMA_PORT=8085
+IKLLAMA_IMAGE="ai-manager/ik-llama:local"
+IKLLAMA_CONTAINER="ai-ikllama"
+IKLLAMA_REPO="https://github.com/ikawrakow/ik_llama.cpp.git#main"
 
 # --- Clients
 OWUI_IMAGE="ghcr.io/open-webui/open-webui:main"
@@ -211,13 +221,14 @@ kcpp_file_name() {
 }
 
 kcpp_add_text_catalog() {
-    # KoboldCpp runs the same GGUF files as llama.cpp: their chat, code and
-    # fast models (pictures need other files there).
+    # KoboldCpp and ik_llama.cpp run the same GGUF files as llama.cpp:
+    # their chat, code and fast models (pictures need other files there).
     local entry srv use name size desc
     for entry in "${MODEL_CATALOG[@]}"; do
         IFS='|' read -r srv use name size desc <<< "$entry"
         [[ "$srv" == "llamacpp" && "$use" != "vision" ]] || continue
         MODEL_CATALOG+=("koboldcpp|$use|$(kcpp_file_name "$name")|$size|$desc")
+        MODEL_CATALOG+=("ikllama|$use|$(kcpp_file_name "$name")|$size|$desc")
         KOBOLDCPP_TEXT_SOURCES+=("$(kcpp_file_name "$name")|$name")
     done
 }
@@ -386,7 +397,7 @@ is_installed() {
 # ------------------------------------------------------------
 
 server_kind() {
-    # ollama (default) | llamacpp | localai | koboldcpp
+    # ollama (default) | llamacpp | localai | koboldcpp | ikllama
     get_setting SERVER ollama
 }
 
@@ -395,6 +406,7 @@ server_label() {
         llamacpp) echo "llama.cpp" ;;
         localai)  echo "LocalAI" ;;
         koboldcpp) echo "KoboldCpp" ;;
+        ikllama)  echo "ik_llama.cpp" ;;
         *)        echo "Ollama" ;;
     esac
 }
@@ -404,6 +416,7 @@ server_container() {
         llamacpp) echo "$LLAMACPP_CONTAINER" ;;
         localai)  echo "$LOCALAI_CONTAINER" ;;
         koboldcpp) echo "$KOBOLDCPP_CONTAINER" ;;
+        ikllama)  echo "$IKLLAMA_CONTAINER" ;;
         *)        echo "$OLLAMA_CONTAINER" ;;
     esac
 }
@@ -414,6 +427,7 @@ server_service() {
         llamacpp) echo "llamacpp" ;;
         localai)  echo "localai" ;;
         koboldcpp) echo "koboldcpp" ;;
+        ikllama)  echo "ikllama" ;;
         *)        echo "ollama" ;;
     esac
 }
@@ -423,6 +437,7 @@ server_port() {
         llamacpp) echo "$LLAMACPP_PORT" ;;
         localai)  echo "$LOCALAI_PORT" ;;
         koboldcpp) echo "$KOBOLDCPP_PORT" ;;
+        ikllama)  echo "$IKLLAMA_PORT" ;;
         *)        echo "$OLLAMA_PORT" ;;
     esac
 }
@@ -433,7 +448,7 @@ server_url() {
 
 server_has_web() {
     # The server's own web page can be the client.
-    [[ "${1:-$(server_kind)}" != "ollama" ]]
+    [[ "${1:-$(server_kind)}" != "ollama" && "${1:-$(server_kind)}" != "ikllama" ]]
 }
 
 server_makes_images() {
@@ -482,6 +497,8 @@ server_gpu_capable() {
     #           with Vulkan)
     #   Intel   llama.cpp and KoboldCpp (Vulkan), LocalAI (oneAPI); not
     #           Ollama's image
+    #   ik_llama.cpp is built for the CPU only.
+    [[ "$(server_kind)" == "ikllama" ]] && return 1
     case "$(gpu_vendor)" in
         nvidia|amd) return 0 ;;
         intel)      [[ "$(server_kind)" != "ollama" ]] ;;
@@ -507,6 +524,7 @@ server_image() {
         localai:intel)          echo "$LOCALAI_IMAGE_INTEL" ;;
         localai:*)              echo "$LOCALAI_IMAGE_CPU" ;;
         koboldcpp:*)            echo "$KOBOLDCPP_IMAGE" ;;
+        ikllama:*)              echo "$IKLLAMA_IMAGE" ;;
         ollama:amd)             echo "$OLLAMA_IMAGE_AMD" ;;
         *)                      echo "$OLLAMA_IMAGE" ;;
     esac
@@ -990,6 +1008,7 @@ server_running() {
         llamacpp) curl -fsS -m 5 "$(server_url)/health" >/dev/null 2>&1 ;;
         localai)  curl -fsS -m 5 "$(server_url)/readyz" >/dev/null 2>&1 ;;
         koboldcpp) curl -fsS -m 5 "$(server_url)/api/extra/version" >/dev/null 2>&1 ;;
+        ikllama)  curl -fsS -m 5 "$(server_url)/health" >/dev/null 2>&1 ;;
         *)        ollama_running ;;
     esac
 }
@@ -999,6 +1018,7 @@ server_version() {
         llamacpp) server_api GET /props | jq -r '.build_info // empty' 2>/dev/null | head -n1 ;;
         localai)  server_api GET /version | jq -r '.version // empty' 2>/dev/null | head -n1 ;;
         koboldcpp) server_api GET /api/extra/version | jq -r '.version // empty' 2>/dev/null | head -n1 ;;
+        ikllama)  echo "built $(docker image inspect -f '{{.Created}}' "$IKLLAMA_IMAGE" 2>/dev/null | cut -c1-10)" ;;
         *)        ollama_version ;;
     esac
 }
@@ -1007,7 +1027,7 @@ wait_for_server() {
 
     # LocalAI's first start installs its backends: give it longer.
     local i tries=60
-    [[ "$(server_kind)" == "localai" || "$(server_kind)" == "koboldcpp" ]] && tries=300
+    [[ "$(server_kind)" == "localai" || "$(server_kind)" == "koboldcpp" || "$(server_kind)" == "ikllama" ]] && tries=300
     for i in $(seq 1 "$tries"); do
         server_running && return 0
         sleep 1
@@ -1041,6 +1061,15 @@ apply_server_settings() {
 
 update_server_image() {
 
+    if [[ "$(server_kind)" == "ikllama" ]]; then
+        ik_build_image || return 1
+        compose up -d "$(server_service)" >/dev/null 2>&1 ||
+            { error "$(server_label) update failed."; return 1; }
+        wait_for_server || { error "$(server_label) is not answering on $(server_url)."; return 1; }
+        success "$(server_label) $(server_version)."
+        return 0
+    fi
+
     info "Updating the $(server_label) image..."
     compose pull "$(server_service)" && compose up -d "$(server_service)" >/dev/null 2>&1 ||
         { error "$(server_label) update failed."; return 1; }
@@ -1062,6 +1091,9 @@ installed_models() {
             kcpp_text_models
             kcpp_image_files
             ;;
+        ikllama)
+            kcpp_text_models
+            ;;
         *)
             ol list 2>/dev/null | awk 'NR > 1 { print $1 }'
             ;;
@@ -1080,6 +1112,10 @@ server_loaded_models() {
                 jq -r '.data[]? | select(.status.value == "loaded") | .id' 2>/dev/null
             ;;
         localai) ;;
+        ikllama)
+            server_api GET /running |
+                jq -r '.running[]? | select((.state // "ready") == "ready") | .model' 2>/dev/null
+            ;;
         koboldcpp)
             # The first entry is the loaded one ("inactive" when none).
             server_api GET /v1/models |
@@ -1096,6 +1132,7 @@ server_pull_model() {
         llamacpp) llamacpp_pull_model "$1" ;;
         localai)  localai_pull_model "$1" ;;
         koboldcpp) kcpp_pull_model "$1" ;;
+        ikllama)  kcpp_pull_model "$1" && ik_write_config ;;
         *)        ollama_pull_model "$1" ;;
     esac
 }
@@ -1105,6 +1142,7 @@ server_rm_model() {
         llamacpp) server_api DELETE "/models?model=$(urlencode "$1")" >/dev/null ;;
         localai)  server_api POST "/models/delete/$(urlencode "$1")" >/dev/null ;;
         koboldcpp) kcpp_rm_model "$1" ;;
+        ikllama)  kcpp_rm_model "$1" && ik_write_config ;;
         *)        ol rm "$1" ;;
     esac
 }
@@ -1113,7 +1151,7 @@ server_search_model() {
     case "$(server_kind)" in
         llamacpp) search_hf_model ;;
         localai)  search_localai_gallery ;;
-        koboldcpp) search_kcpp_model ;;
+        koboldcpp|ikllama) search_kcpp_model ;;
         *)        search_library_model ;;
     esac
 }
@@ -1122,7 +1160,7 @@ server_search_label() {
     case "$(server_kind)" in
         llamacpp) echo "Search Hugging Face" ;;
         localai)  echo "Search LocalAI's gallery" ;;
-        koboldcpp) echo "Search Hugging Face" ;;
+        koboldcpp|ikllama) echo "Search Hugging Face" ;;
         *)        echo "Search ollama.com" ;;
     esac
 }
@@ -1244,7 +1282,12 @@ localai_pull_model() {
 # ------------------------------------------------------------
 
 kcpp_dir() {
-    echo "$DATA_DIR/koboldcpp"
+    # GGUF files kept by this script: KoboldCpp's or ik_llama.cpp's.
+    if [[ "$(server_kind)" == "ikllama" ]]; then
+        echo "$DATA_DIR/ikllama"
+    else
+        echo "$DATA_DIR/koboldcpp"
+    fi
 }
 
 kcpp_text_models() {
@@ -1307,7 +1350,11 @@ kcpp_write_config() {
 kcpp_unload() {
     # Frees the RAM: the next request loads its model with the new options.
     server_running || return 0
-    server_api POST /api/admin/reload_config '{"filename":"unload_model"}' >/dev/null
+    if [[ "$(server_kind)" == "ikllama" ]]; then
+        server_api GET /unload >/dev/null
+    else
+        server_api POST /api/admin/reload_config '{"filename":"unload_model"}' >/dev/null
+    fi
 }
 
 kcpp_hf_file() {
@@ -1423,6 +1470,7 @@ search_kcpp_model() {
 model_makes_images() {
     # A model that creates pictures (LocalAI's from the catalogue,
     # KoboldCpp's by where it is kept).
+    [[ "$(server_kind)" == "ikllama" ]] && return 1
     if [[ "$(server_kind)" == "koboldcpp" ]]; then
         kcpp_image_files | grep -qxF "$1"
         return
@@ -2758,11 +2806,96 @@ $(gpu_devices_yaml)
 EOF
 }
 
+ik_write_config() {
+
+    # llama-swap's list: one entry per GGUF file, each started with
+    # ik_llama.cpp's server when a request names it (one at a time) and
+    # stopped after "Keep in memory" without use. It rereads this file
+    # when it changes (-watch-config).
+    local dir f ttl ctx entries=""
+    dir="$DATA_DIR/ikllama"
+    mkdir -p "$dir/config" "$dir/models"
+    ttl="$(keep_alive_seconds)"
+    (( ttl < 0 )) && ttl=0
+    ctx="$(context_length)"
+
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        entries+="  \"$f\":
+    ttl: $ttl
+    cmd: >
+      /app/llama-server --model \"/models/$f\" --host 127.0.0.1 --port \${PORT}
+      --ctx-size $ctx --parallel 1 --jinja -fa on
+"
+    done < <(kcpp_text_models)
+
+    {
+        echo "# Generated by ai-manager.sh -- changes are overwritten."
+        echo "healthCheckTimeout: 1800"
+        echo "logLevel: info"
+        echo "startPort: 10001"
+        if [[ -n "$entries" ]]; then
+            echo "models:"
+            printf '%s' "$entries"
+        else
+            echo "models: {}"
+        fi
+    } > "$dir/config/config.yaml.tmp"
+    mv -f "$dir/config/config.yaml.tmp" "$dir/config/config.yaml"
+}
+
+ikllama_service_yaml() {
+
+    # Its own image, built here (Server > Update image rebuilds it), so
+    # "docker compose pull" leaves it alone. Runs as your user, models
+    # and config read-only.
+    local uid gid ro=":ro"
+    uid="$(id -u)"
+    gid="$(id -g)"
+    selinux_active && ro=":ro,z"
+    ik_write_config
+
+    cat <<EOF
+  ikllama:
+    image: $IKLLAMA_IMAGE
+    pull_policy: never
+    container_name: $IKLLAMA_CONTAINER
+$(server_net_yaml)
+    user: "$uid:$gid"
+$(common_limits_yaml)
+    entrypoint: ["/app/llama-swap", "-config", "/config/config.yaml", "-watch-config", "-listen", ":$IKLLAMA_PORT"]
+    volumes:
+      - ./data/ikllama/models:/models$ro
+      - ./data/ikllama/config:/config$ro
+    restart: unless-stopped
+
+EOF
+}
+
+ik_build_image() {
+
+    # Compiles ik_llama.cpp from its repository for this CPU (its own
+    # recipe, docker/ik_llama-cpu.Containerfile, with llama-swap).
+    info "Building ik_llama.cpp for this CPU: 15-30 minutes, the CPU at full"
+    info "load meanwhile (other services slow down)."
+    echo
+    if ! docker build --target swap \
+            --build-arg GGML_NATIVE=ON \
+            --build-arg BUILDKIT_CONTEXT_KEEP_GIT_DIR=1 \
+            -f docker/ik_llama-cpu.Containerfile \
+            -t "$IKLLAMA_IMAGE" "$IKLLAMA_REPO"; then
+        error "The build failed (see above)."
+        return 1
+    fi
+    success "ik_llama.cpp built."
+}
+
 server_service_yaml() {
     case "$(server_kind)" in
         llamacpp) llamacpp_service_yaml ;;
         localai)  localai_service_yaml ;;
         koboldcpp) koboldcpp_service_yaml ;;
+        ikllama)  ikllama_service_yaml ;;
         *)        ollama_service_yaml ;;
     esac
 }
@@ -5036,6 +5169,8 @@ choose_server() {
     echo "  2  llama.cpp   chat and code; lightest, uses almost any graphics card"
     echo "  3  LocalAI     all in one: chat, code and creating pictures; heavier"
     echo "  4  KoboldCpp   chat, code and creating pictures; light, a single program"
+    echo "  5  ik_llama.cpp  chat and code; fastest on CPU (no graphics card), built"
+    echo "                 on this machine the first time (15-30 minutes)"
     echo
     read -r -p "Select [1]: " choice || return 1
 
@@ -5044,6 +5179,7 @@ choose_server() {
         2) save_setting SERVER llamacpp ;;
         3) save_setting SERVER localai ;;
         4) save_setting SERVER koboldcpp ;;
+        5) save_setting SERVER ikllama ;;
         *) error "Invalid selection."; return 1 ;;
     esac
 }
@@ -5180,6 +5316,10 @@ install_server() {
     info "Setting up $(server_label) and $(ui_label)..."
     write_interface_files "$(default_model)"
 
+    if [[ "$(server_kind)" == "ikllama" ]] && ! docker image inspect "$IKLLAMA_IMAGE" >/dev/null 2>&1; then
+        ik_build_image || { pause; return 1; }
+    fi
+
     info "Downloading the images (the first time takes a few minutes)..."
     if ! compose pull; then
         error "Could not download the images."
@@ -5292,6 +5432,11 @@ update_server() {
 
     info "Updating $(server_label) and $(ui_label)..."
     write_interface_files "$(default_model)"
+
+    if [[ "$(server_kind)" == "ikllama" ]] &&
+       confirm "Also rebuild ik_llama.cpp with its latest code (15-30 minutes)?"; then
+        ik_build_image || true
+    fi
 
     if compose pull && compose up -d; then
         wait_for_server && wait_for_ui &&
