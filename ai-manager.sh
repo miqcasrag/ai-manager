@@ -1279,8 +1279,18 @@ kcpp_dir() {
     fi
 }
 
+kcpp_safe_name() {
+    # File names this script keeps and writes into configuration files:
+    # letters, digits and . _ - only.
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.gguf$ ]]
+}
+
 kcpp_text_models() {
-    find "$(kcpp_dir)/models" -maxdepth 1 -type f -name '*.gguf' -printf '%f\n' 2>/dev/null | sort
+    # (Files with other names, put there by hand, are left out.)
+    local f
+    while IFS= read -r f; do
+        kcpp_safe_name "$f" && echo "$f"
+    done < <(find "$(kcpp_dir)/models" -maxdepth 1 -type f -name '*.gguf' -printf '%f\n' 2>/dev/null | sort)
 }
 
 kcpp_image_files() {
@@ -1400,7 +1410,7 @@ kcpp_pull_model() {
 
     if ! src="$(kcpp_source "$name")"; then
         # A "repo:quant" typed by hand (CLI): saved under its file name.
-        if [[ "$name" == */*:* ]]; then
+        if [[ "$name" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$ ]]; then
             src="$name"
             name="$(kcpp_file_name "$src")"
             typed=1
@@ -1408,6 +1418,11 @@ kcpp_pull_model() {
             error "Unknown model $name: use Search, or give it as repo:quant."
             return 1
         fi
+    fi
+
+    if ! kcpp_safe_name "$name"; then
+        error "Unusable file name: $name"
+        return 1
     fi
 
     if [[ "$src" == *:* ]]; then
@@ -1452,6 +1467,7 @@ search_kcpp_model() {
     local src name
     src="$(search_hf_model)" || return 1
     name="$(kcpp_file_name "$src")"
+    kcpp_safe_name "$name" || { error "Unusable name: $src" >&2; return 1; }
     kcpp_register_source "$name" "$src"
     echo "$name"
 }
