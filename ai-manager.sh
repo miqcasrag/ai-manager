@@ -68,6 +68,9 @@ LOCALAI_IMAGE_NVIDIA="docker.io/localai/localai:latest-gpu-nvidia-cuda-12"
 
 OLLAMA_IMAGE_AMD="docker.io/ollama/ollama:rocm"       # NVIDIA uses $OLLAMA_IMAGE
 LOCALAI_CONTAINER="ai-localai"
+# LocalAI's model gallery read straight from its source, the list this
+# script's model names come from (its default index mirror can lag behind).
+LOCALAI_GALLERIES='[{"name":"localai","url":"github:mudler/LocalAI/gallery/index.yaml@master"}]'
 
 # One image for every graphics card: CUDA for NVIDIA, Vulkan for AMD and
 # Intel, chosen by its launch options.
@@ -1292,7 +1295,12 @@ localai_pull_model() {
             echo >&2
             err="$(jq -r '.error // empty | if type == "object" then (.message // tostring) else tostring end' <<< "$state" 2>/dev/null)"
             if [[ -n "$err" && "$err" != "null" ]]; then
-                error "LocalAI: $err"
+                if [[ "$err" == *"no model found"* ]]; then
+                    error "LocalAI's gallery has no model named $model."
+                    error "Run Setup > Update (it refreshes LocalAI and its gallery) and try again."
+                else
+                    error "LocalAI: $err"
+                fi
                 return 1
             fi
             return 0
@@ -2805,6 +2813,7 @@ $(gpu_devices_yaml)
       - LOCALAI_WATCHDOG_IDLE=true
       - LOCALAI_WATCHDOG_IDLE_TIMEOUT=$(current_keep_alive)
       - LOCALAI_CONTEXT_SIZE=$(context_length)
+      - 'LOCALAI_GALLERIES=$LOCALAI_GALLERIES'
     volumes:
       - ./data/localai/models:/models$z
       - ./data/localai/backends:/backends$z
