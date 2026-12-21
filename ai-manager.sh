@@ -51,7 +51,6 @@ OS_RELEASE_FILE="/etc/os-release"
 # --- Servers (all listen on 127.0.0.1 unless their own web page is the
 #     client and Home network is on)
 OLLAMA_PORT=11435
-OLLAMA_URL="http://127.0.0.1:$OLLAMA_PORT"
 OLLAMA_IMAGE="docker.io/ollama/ollama:latest"
 OLLAMA_CONTAINER="ai-ollama"
 
@@ -435,7 +434,8 @@ server_service() {
     esac
 }
 
-server_port() {
+server_internal_port() {
+    # The port inside its container (and its default on this machine).
     case "$(server_kind)" in
         llamacpp) echo "$LLAMACPP_PORT" ;;
         localai)  echo "$LOCALAI_PORT" ;;
@@ -443,6 +443,33 @@ server_port() {
         ikllama)  echo "$IKLLAMA_PORT" ;;
         *)        echo "$OLLAMA_PORT" ;;
     esac
+}
+
+server_port() {
+    # Its port on this machine: the default, or a free one picked at
+    # install when another program had it.
+    get_setting SERVER_PORT "$(server_internal_port)"
+}
+
+pick_server_port() {
+
+    # At install: the default port, or the next free one after it.
+    local port tries=0
+    port="$(server_internal_port)"
+    while port_in_use "$port" && (( tries < 50 )); do
+        port=$((port + 1))
+        tries=$((tries + 1))
+    done
+    if port_in_use "$port"; then
+        error "No free port near $(server_internal_port) for $(server_label)."
+        return 1
+    fi
+    if [[ "$port" != "$(server_internal_port)" ]]; then
+        info "Port $(server_internal_port) is used by another program: $(server_label) will use $port."
+        save_setting SERVER_PORT "$port"
+    else
+        save_setting SERVER_PORT ""
+    fi
 }
 
 server_url() {
@@ -741,7 +768,13 @@ volume_label() {
 }
 
 port_in_use() {
-    ss -Hltn "sport = :$1" 2>/dev/null | grep -q .
+    # Listening on this machine (ss), or, without ss, accepting
+    # connections on 127.0.0.1.
+    if command -v ss >/dev/null 2>&1; then
+        ss -Hltn "sport = :$1" 2>/dev/null | grep -q .
+    else
+        timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null
+    fi
 }
 
 mem_available_mb() {
@@ -950,11 +983,11 @@ install_dependencies() {
 # ============================================================
 
 ollama_running() {
-    curl -fsS "$OLLAMA_URL/api/version" >/dev/null 2>&1
+    curl -fsS "$(server_url)/api/version" >/dev/null 2>&1
 }
 
 ollama_version() {
-    curl -fsS "$OLLAMA_URL/api/version" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
+    curl -fsS "$(server_url)/api/version" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
 }
 
 ol() {
@@ -2629,10 +2662,8 @@ server_net_yaml() {
     # server_bind_host (127.0.0.1, or the home network when its own page
     # is the client). With a personal agent it also joins the agent's
     # isolated network, where the agent reaches it by name.
-    local port
-    port="$(server_port)"
     echo "    ports:"
-    echo "      - \"$(server_bind_host):$port:$port\""
+    echo "      - \"$(server_bind_host):$(server_port):$(server_internal_port)\""
     agent_networks_yaml
 }
 
@@ -2990,7 +3021,7 @@ write_openwebui_files() {
     # OpenAI-compatible one (LocalAI also makes pictures for it).
     local backend
     if [[ "$(server_kind)" == "ollama" ]]; then
-        backend="OLLAMA_BASE_URL=$OLLAMA_URL
+        backend="OLLAMA_BASE_URL=$(server_url)
 ENABLE_OPENAI_API=false"
     else
         backend="ENABLE_OLLAMA_API=false
@@ -4415,7 +4446,7 @@ mcp_needed() {
 
 # Inside the agent's isolated network, everything goes by service name.
 agent_server_url() {
-    echo "http://$(server_service):$(server_port)"
+    echo "http://$(server_service):$(server_internal_port)"
 }
 
 agent_openai_url() {
@@ -5309,6 +5340,7 @@ install_server() {
 
     # 1. Server, client, GPU
     choose_server || { rm -f "$SETTINGS_FILE"; pause; return 1; }
+    pick_server_port || { rm -f "$SETTINGS_FILE"; pause; return 1; }
     echo
     choose_client || { rm -f "$SETTINGS_FILE"; pause; return 1; }
     echo
@@ -5319,7 +5351,7 @@ install_server() {
     [[ "$(client_kind)" != "builtin" ]] && ports+=("$(ui_port)")
     [[ "$(ui_kind)" == "librechat" ]] && ports+=("$LC_MONGO_PORT" "$LC_MEILI_PORT")
     for port in "${ports[@]}"; do
-        if command -v ss >/dev/null 2>&1 && port_in_use "$port"; then
+        if port_in_use "$port"; then
             error "Port $port is already in use by another program."
             rm -f "$SETTINGS_FILE"
             pause
